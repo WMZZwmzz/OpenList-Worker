@@ -183,6 +183,22 @@ test("被篡改的签名仍应 401（对照，证明断言有效）", async () =
   assert.equal(hit.status, 401)
 })
 
+test("WebDAV downloads still work with guests disabled and default signing settings", async () => {
+  const env = {}
+  const db = dbWith(makeLocalRoot())
+  db.users.find((user) => user.username === "guest").disabled = true
+  await saveDb(db, env)
+  const app = appOf()
+  const res = await app.request("/dav/a.mp4", { headers: DAV_AUTH }, env)
+  assert.equal(res.status, 302)
+  const location = res.headers.get("Location")!
+  assert.ok(Number(signOf(location).split(".")[0]) > Math.floor(Date.now() / 1000))
+  const file = await app.request(location, {}, env)
+  assert.equal(file.status, 200)
+  assert.equal(file.headers.get("Cache-Control"), "private, no-store")
+  assert.equal(await file.text(), "fake-mp4-bytes")
+})
+
 test("cleanup", () => {
   for (const root of tmpRoots) {
     try {

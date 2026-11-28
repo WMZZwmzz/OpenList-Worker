@@ -528,6 +528,19 @@ export const MYSQL_SCHEMA: string[] = buildDdl("mysql")
  * 与「列式表」分离：map/key 格式仍然以键值对方式落盘，sql 格式才用上面的
  * 列式表。驱动层需同时创建这两类表。
  */
+export function sqliteKvCompareAndSet(key: string, expected: string | null, value: string | null) {
+  if (expected === null) {
+    return {
+      sql: "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING RETURNING key",
+      params: [key, value],
+    }
+  }
+  if (value === null) {
+    return { sql: "DELETE FROM kv WHERE key = ? AND value = ? RETURNING key", params: [key, expected] }
+  }
+  return { sql: "UPDATE kv SET value = ? WHERE key = ? AND value = ? RETURNING key", params: [value, key, expected] }
+}
+
 export const KV_SCHEMA_SQLITE: string[] = [
   `CREATE TABLE IF NOT EXISTS ${quote("kv")} (${quote("key")} TEXT PRIMARY KEY, ${quote("value")} TEXT NOT NULL)`,
 ]

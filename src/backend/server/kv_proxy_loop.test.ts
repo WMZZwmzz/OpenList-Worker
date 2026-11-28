@@ -40,7 +40,8 @@ const kvEnv = (): any => ({
   DB_DRIVER: "kv",
   DB_FORMAT: "map",
   JWT_SECRET: JWT,
-  __requestOrigin: "https://example.workers.dev",
+  EO_KV_PROXY_SECRET: "edgeone-service-only-test-secret",
+  EO_KV_URLS: "https://example.workers.dev",
 })
 
 test("KV proxy health accepts a valid key listing", async () => {
@@ -55,6 +56,23 @@ test("KV proxy health accepts a valid key listing", async () => {
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test("KV proxy contacts only the configured origin and disables redirects", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ keys: [] }),
+  )
+  const env = { ...kvEnv(), __requestOrigin: "https://other.example" }
+  assert.equal(await kvDriver.isAvailable({ ...env, EO_KV_URLS: " " }), false)
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.equal(await kvDriver.isAvailable(env), true)
+  assert.equal(fetch.mock.callCount(), 1)
+  const [url, options] = fetch.mock.calls[0].arguments as unknown as [string, RequestInit]
+  assert.equal(new URL(url).origin, env.EO_KV_URLS)
+  assert.equal(options.redirect, "error")
+  const headers = new Headers(options.headers)
+  assert.equal(headers.get("X-Internal-Call"), env.EO_KV_PROXY_SECRET)
+  assert.equal(headers.get("Authorization"), null)
 })
 
 test("KV proxy health rejects an HTML 200 response", async () => {

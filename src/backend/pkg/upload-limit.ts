@@ -83,6 +83,15 @@ export async function readBodyWithinLimit(
       ? Number(limitOverride)
       : getUploadSizeLimit(c, part)
 
+  return readRequestBodyWithinLimit(c, max)
+}
+
+/** Read actual request bytes up to an endpoint's own limit. */
+export async function readRequestBodyWithinLimit(
+  c: any,
+  max: number,
+): Promise<{ ok: true; buffer: Uint8Array<ArrayBuffer> } | { ok: false; limit: number }> {
+  if (Number(c?.req?.header?.("Content-Length")) > max) return { ok: false, limit: max }
   const body = c?.req?.raw?.body
   if (!body || typeof body.getReader !== "function") {
     // 退化路径：上下文里没有可用的 ReadableStream（例如只提供 arrayBuffer()

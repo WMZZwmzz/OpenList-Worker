@@ -1,11 +1,12 @@
 import { Hono } from "hono"
 import { getSettings, resolvePath } from "../internal/model/db"
 import { parseRangeHeader } from "../internal/stream/stream"
-import { flushPendingDriverState, getDriver } from "../internal/op/storage"
+import { flushPendingDriverState, getDriver, StoragePermissionError } from "../internal/op/storage"
 import { resolveShare, shareClientKey } from "../internal/op/share"
 import { getUserFromContext } from "./middlewares"
 import { canAccess, getNearestMeta } from "../pkg/meta"
 import {
+  DEFAULT_DOWNLOAD_LINK_TTL,
   needDownloadSign,
   verifyDownloadSign,
   signDownloadPath,
@@ -18,7 +19,7 @@ import { encodeDownloadPath } from "../pkg/path"
 import { assertLocalPathInsideRoot } from "../pkg/local-fs-guard"
 import {
   assertSafeUrl,
-  assertSafeUrlWithDns,
+  fetchWithAddressPolicy,
   getTrustedHosts,
 } from "../pkg/http"
 import {
@@ -110,17 +111,7 @@ export async function safeProxyFetch(
   let current = url
   let currentHeaders = headers
   for (let i = 0; i < MAX_REDIRECTS; i++) {
-    try {
-      // A-27：静态黑名单 + DNS 解析双重校验（Node 运行时）。
-      await assertSafeUrlWithDns(current, "Proxy download", allowHosts)
-    } catch (e: any) {
-      throw new Error(e?.message || "SSRF blocked: restricted destination")
-    }
-
-    const res = await fetch(current, {
-      headers: currentHeaders,
-      redirect: "manual",
-    })
+    const res = await fetchWithAddressPolicy(current, { headers: currentHeaders }, "Proxy download", allowHosts)
 
     const location = res.headers.get("location")
     if (res.status >= 300 && res.status < 400 && location) {
@@ -181,6 +172,7 @@ async function proxyUpstream(
     storage?: any
     /** 全局设置 proxy_ignore_headers */
     ignoreHeaders?: unknown
+    privateResponse?: boolean
   } = {},
 ) {
   const proxyRange = opts.proxyRange ?? false
@@ -189,11 +181,8 @@ async function proxyUpstream(
   // native_proxy 会把整份文件当作云函数响应体回传，超过平台上限时请求根本到不了
   // 本函数（平台直接返回 413 错误页），因此在这里提前决策：能直连就降级 302，
   // 不能直连则返回可读的 413。详见 server/proxy_request.ts 顶部说明。
-  const authBound = isAuthBoundDownload(
-    driver,
-    fileItem.raw_url_headers,
-    opts.storage,
-  )
+  const authBound = Boolean(fileItem.raw_url_private) ||
+    isAuthBoundDownload(driver, fileItem.raw_url_headers, opts.storage)
   const payloadAction = decideProxyPayloadAction({
     size: Number(fileItem.size) || 0,
     // proxy_range 关闭时不透传 Range，上游返回的是完整文件
@@ -356,7 +345,9 @@ async function proxyUpstream(
   const lastModified = upstreamRes.headers.get("last-modified")
   if (lastModified) c.header("Last-Modified", lastModified)
   const cacheControl = upstreamRes.headers.get("cache-control")
-  if (cacheControl) c.header("Cache-Control", cacheControl)
+  if (cacheControl && !opts.privateResponse) {
+    c.header("Cache-Control", cacheControl)
+  }
   // FIX(H-3): 上游响应头已按白名单回显，但对 Content-Disposition 额外
   // 清洗 CR/LF 与控制字符，防止恶意上游注入额外响应头（Set-Cookie/Location）。
   const contentDisposition = upstreamRes.headers.get("content-disposition")
@@ -411,7 +402,7 @@ async function buildDownProxyUrl(
 
   if (!getDisableProxySign(storage) && !/[?&]sign=/.test(template)) {
     try {
-      const sign = await signDownloadPath(c, reqPath, await getSignExpiresIn(c))
+      const sign = await signDownloadPath(c, reqPath, await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL))
       if (sign) {
         // 判断「模板是否自带 sign」只能看模板：文件名里合法地含有 `&sign=` 时，
         // 对拼接结果做正则会误判成「已有签名」从而跳过补签，等于让攻击者自己
@@ -466,10 +457,13 @@ rawRouter.get("/*", async (c) => {
 
   try {
     let reqPath = reqPath0
+    let privateResponse = false
     // Share download: /sd/{shareId}/... — map to the real storage path
     const isSharePath =
       c.req.path.startsWith("/api/sd") || c.req.path.startsWith("/sd")
     if (isSharePath) {
+      privateResponse = true
+      c.header("Cache-Control", "private, no-store")
       // 分享密码优先从 cookie（browser-password）读取，避免密码出现在 URL 中；
       // 兼容旧版 ?pwd= 参数（已有分享链接/收藏夹里的旧链接仍可用）。
       const cookieHeader = c.req.header("Cookie") || ""
@@ -511,24 +505,18 @@ rawRouter.get("/*", async (c) => {
         return c.text("Access denied", 403)
       }
       reqPath = shareRes.realPath
-    } else {
-      // 对齐 Go server/router.go：
-      //   r.GET("/d/*path", middlewares.PathParse, middlewares.Down(sign.Verify), ...)
-      //   r.GET("/p/*path", middlewares.PathParse, middlewares.Down(sign.Verify), ...)
-      //
-      // 这两个端点**没有 Auth 中间件**，是设计上的「公开下载端点」——
-      // 直链要能被 <video src>、<img src>、播放器、下载器直接消费，而这些
-      // 客户端无法携带 Authorization 头。访问控制完全由 needSign 决定：
-      // 需要签名时校验签名，不需要时公开放行。
-      //
-      // 此前 TS 版在此处强制要求登录用户，与 Go 不符：guest 存在时靠 guest
-      // 兜底看不出问题，guest 一被禁用，列目录/播放视频就全部 401。
-      if (await needDownloadSign(c, reqPath)) {
-        const sign = c.req.query("sign") || ""
-        const ok = await verifyDownloadSign(c, reqPath, sign)
-        if (!ok) {
-          return c.text("sign verify failed", 401)
-        }
+    }
+
+    const sign = isSharePath ? "" : c.req.query("sign") || ""
+    const mediaScoped =
+      isProxyEndpoint &&
+      c.req.query("scope") === "media" &&
+      (await verifyDownloadSign(c, reqPath, sign, "media"))
+    if (!isSharePath && (mediaScoped || (await needDownloadSign(c, reqPath)))) {
+      privateResponse = true
+      c.header("Cache-Control", "private, no-store")
+      if (!mediaScoped && !(await verifyDownloadSign(c, reqPath, sign))) {
+        return c.text("sign verify failed", 401)
       }
     }
 
@@ -556,6 +544,7 @@ rawRouter.get("/*", async (c) => {
         driver: resolved.storage.driver,
         storage: resolved.storage,
         ignoreHeaders: settings.proxy_ignore_headers,
+        privateResponse,
       }
 
       // /p 是公开代理端点，对齐 Go handles.Proxy() 的 canProxy() 检查：
@@ -564,16 +553,8 @@ rawRouter.get("/*", async (c) => {
       // 媒体库签发的 /p（scope=media）：签名本身覆盖了 scope，等价于
       // 「该用户已获授权读取这个文件」，因此不再受存储 web_proxy 限制。
       // 不满足时仍按原策略判定（公开 /p 端点防滥用）。
-      const mediaScoped =
-        (c.req.query("scope") || "") === "media" &&
-        (await verifyDownloadSign(
-          c,
-          reqPath,
-          c.req.query("sign") || "",
-          "media",
-        ))
       if (
-        isProxyEndpoint &&
+        (isProxyEndpoint || c.req.query("proxy") === "true") &&
         !mediaScoped &&
         !canUseProxyEndpoint({
           storage: resolved.storage,
@@ -621,6 +602,14 @@ rawRouter.get("/*", async (c) => {
           }
 
           if (fileItem && fileItem.raw_url) {
+            if (fileItem.raw_url_private ||
+                isAuthBoundDownload(normDriver, fileItem.raw_url_headers, resolved.storage)) {
+              c.header("Cache-Control", "private, no-store")
+              return proxyUpstream(c, fileItem, reqPath, trustedHosts, {
+                ...proxyOpts,
+                privateResponse: true,
+              })
+            }
             // 下载模式决策：对齐 Go 的 ShouldProxy()/canProxy() + webdav_policy。
             //   - 驱动强制代理（MustProxy）> 存储 web_proxy > /p、/sd 路径 >
             //     存储 webdav_policy > 驱动默认（PreferProxy）> 302_redirect
@@ -692,6 +681,9 @@ rawRouter.get("/*", async (c) => {
             fileItem &&
             !fileItem.is_dir
           ) {
+            const streamContext = normDriver === "strm"
+              ? { env: c.env, user: await getUserFromContext(c) }
+              : undefined
             // 服务端回传字节流（此分支没有 raw_url，无法降级为直链）
             // → 同样受平台响应体上限约束，超限时直接给出可读的 413。
             const streamSize = Number(fileItem.size) || 0
@@ -732,6 +724,7 @@ rawRouter.get("/*", async (c) => {
               const stream = await (driver as any).createReadStream(
                 resolved.physical,
                 { start, end },
+                streamContext,
               )
               c.header("Content-Range", `bytes ${start}-${end}/${size}`)
               c.header("Accept-Ranges", "bytes")
@@ -744,6 +737,8 @@ rawRouter.get("/*", async (c) => {
               c.header("Content-Type", "application/octet-stream")
               const stream = await (driver as any).createReadStream(
                 resolved.physical,
+                undefined,
+                streamContext,
               )
               return c.body(stream as any)
             }
@@ -759,6 +754,7 @@ rawRouter.get("/*", async (c) => {
             )
           }
         } catch (e: any) {
+          if (e instanceof StoragePermissionError) return c.text("Permission denied", 403)
           secureError(
             `[rawRouter] Driver get failed for '${logPath(reqPath)}':`,
             e.message,

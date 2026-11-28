@@ -247,6 +247,7 @@ test("未配置 JWT_SECRET：初始化成功后必须自动生成并持久化密
   const env: any = {
     DB_DRIVER: "kv",
     DB_FORMAT: "map",
+    SETUP_TOKEN: "test-setup-token",
     KV: kv,
     // 故意不配 JWT_SECRET
   }
@@ -255,7 +256,7 @@ test("未配置 JWT_SECRET：初始化成功后必须自动生成并持久化密
     "/api/public/init/setup",
     {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "X-Setup-Token": "test-setup-token" },
       body: JSON.stringify({ username: "admin", password: "admin1234" }),
     } as any,
     env,

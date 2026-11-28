@@ -101,6 +101,23 @@ test("Content-Length 与实际读到长度不符（截断）→ 503", async () =
   assert.equal((await envelope(res)).message, RETRY_MESSAGE)
 })
 
+test("JSON request bytes are capped even without Content-Length", async () => {
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(2 * 1024 * 1024 + 1))
+      controller.close()
+    },
+  })
+  const request = new Request("http://localhost/api/fs/list", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+    duplex: "half",
+  } as any)
+  const res = await buildApp().request(request, undefined, env)
+  assert.equal(res.status, 413)
+})
+
 test("读到完整 body 后，非法 JSON 仍然是 400（客户端问题）", async () => {
   const res = await buildApp().request(
     jsonPost("/api/auth/login", "not-a-json"),

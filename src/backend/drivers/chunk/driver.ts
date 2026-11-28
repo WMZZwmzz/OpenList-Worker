@@ -9,6 +9,7 @@ import {
 } from "../../internal/driver/base"
 import { ChunkAddition, ChunkPart } from "./types"
 import { escapeRegExp } from "../../pkg/path"
+import { fetchCheckedDownload, getTrustedHosts } from "../../pkg/http"
 
 function joinPath(a: string, b: string): string {
   const left = String(a || "").replace(/\/+$/, "")
@@ -31,6 +32,7 @@ export class ChunkDriver implements StorageDriver {
   private addition: ChunkAddition
   private remoteDriver: StorageDriver | null = null
   private remoteRoot = "/"
+  private trustedHosts = getTrustedHosts(null)
   private chunkPrefix: string
   private customExt: string
   private partSize: number
@@ -50,7 +52,7 @@ export class ChunkDriver implements StorageDriver {
       throw new Error("[Chunk] chunk_prefix must not be empty")
     }
     // 动态 import 避免循环依赖
-    const { resolvePath } = await import("../../internal/model/db")
+    const { getEnvCtx, resolvePath } = await import("../../internal/model/db")
     const { getDriver } = await import("../../internal/op/storage")
     const resolved = await resolvePath(this.addition.remote_path || "/")
     if (resolved.isVirtual || !resolved.storage) {
@@ -59,6 +61,7 @@ export class ChunkDriver implements StorageDriver {
       )
     }
     this.remoteRoot = resolved.physical || "/"
+    this.trustedHosts = getTrustedHosts(resolved.storage.addition, getEnvCtx())
     this.remoteDriver = await getDriver(
       resolved.storage.driver,
       resolved.storage,
@@ -392,73 +395,66 @@ export class ChunkDriver implements StorageDriver {
         `[Chunk] chunk part '${unknownSize.name}' has unknown size (reported 0); refusing to merge`,
       )
     }
-    const totalSize = parts.reduce((sum, p) => sum + p.size, 0)
-    const remoteDriver = this.remoteDriver
-    const chunkPrefix = this.chunkPrefix
-
-    let skip = range?.start ?? 0
-    let remaining = range ? range.end - range.start + 1 : totalSize
-
-    const stream = new ReadableStream<Uint8Array>({
-      start: async (controller) => {
-        for (const part of parts) {
-          const partSize = part.size
-          if (skip >= partSize) {
-            skip -= partSize
-            continue
-          }
-          let url = part.raw_url
-          if (!url) {
-            // 尝试重新获取该分片的下载链接
-            const dir = dirname(physicalPath)
-            const partPath = joinPath(
-              joinPath(dir, chunkPrefix + basename(physicalPath)),
-              part.name,
-            )
-            try {
-              const item = await remoteDriver!.get("", partPath)
-              url = item.raw_url || ""
-            } catch {
-              url = ""
-            }
-          }
-          if (!url) {
-            controller.error(
-              new Error(
-                `[Chunk] failed to resolve download url for ${part.name}`,
-              ),
-            )
-            return
-          }
-          const resp = await fetch(url, {
-            headers: part.raw_url_headers || {},
-          })
-          if (!resp.ok) {
-            controller.error(
-              new Error(
-                `[Chunk] download part ${part.name} failed: HTTP ${resp.status}`,
-              ),
-            )
-            return
-          }
-          const buf = new Uint8Array(await resp.arrayBuffer())
-          let slice = buf
-          if (skip > 0) {
-            slice = slice.subarray(skip)
-            skip = 0
-          }
-          if (remaining >= 0 && slice.length > remaining) {
-            slice = slice.subarray(0, remaining)
-          }
-          if (slice.length > 0) controller.enqueue(slice)
-          if (remaining >= 0) {
-            remaining -= slice.length
-            if (remaining <= 0) break
-          }
-        }
-        controller.close()
+    const abort = new AbortController()
+    const data = this.readParts(physicalPath, parts, abort.signal, range)
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const { value, done } = await data.next()
+        if (done) controller.close()
+        else controller.enqueue(value)
+      },
+      async cancel() {
+        abort.abort()
+        await data.return(undefined)
       },
     })
-    return stream
+  }
+
+  private async *readParts(
+    physicalPath: string,
+    parts: ChunkPart[],
+    signal: AbortSignal,
+    range?: { start: number; end: number },
+  ): AsyncGenerator<Uint8Array> {
+    let skip = range?.start ?? 0
+    let remaining = range ? range.end - range.start + 1 : Infinity
+    for (const part of parts) {
+      if (remaining <= 0) return
+      if (skip >= part.size) {
+        skip -= part.size
+        continue
+      }
+      signal.throwIfAborted()
+      const source = part.raw_url ? part :
+        await this.remoteDriver!.get("", joinPath(this.chunkDirRemote(physicalPath), part.name))
+      if (!source.raw_url) throw new Error(`[Chunk] missing download URL for ${part.name}`)
+      const response = await fetchCheckedDownload(source.raw_url, {
+        headers: source.raw_url_headers,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+      }, "Chunk download", this.trustedHosts)
+      if (!response.ok || !response.body) {
+        await response.body?.cancel().catch(() => {})
+        throw new Error(`[Chunk] download part ${part.name} failed: HTTP ${response.status}`)
+      }
+      const reader = response.body.getReader()
+      let bytesRead = 0
+      try {
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          bytesRead += value.byteLength
+          if (bytesRead > part.size) throw new Error(`[Chunk] part ${part.name} exceeds its declared size`)
+          const slice = value.subarray(skip, skip + remaining)
+          skip = Math.max(0, skip - value.byteLength)
+          remaining -= slice.byteLength
+          if (slice.byteLength) yield slice
+          if (remaining <= 0) return
+        }
+        if (bytesRead !== part.size) throw new Error(`[Chunk] part ${part.name} ended before its declared size`)
+      } finally {
+        await reader.cancel().catch(() => {})
+        reader.releaseLock()
+      }
+    }
   }
 }

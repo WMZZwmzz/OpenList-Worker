@@ -24,7 +24,11 @@ function makeDriverWithFakeSFTP(fake: any): SFTPDriver {
     username: "root",
     password: "x",
   })
-  ;(driver as any).client["sftpClient"] = fake
+  ;(driver as any).client["sftpClient"] = {
+    realpath: (p: string, cb: any) => cb(null, p),
+    lstat: (_p: string, cb: any) => cb(null, { isDirectory: () => false }),
+    ...fake,
+  }
   return driver
 }
 
@@ -53,7 +57,7 @@ test("SFTP remove() 对项自身路径调用 lstat/unlink，不拼接 name", asy
 
   assert.deepEqual(
     calls,
-    ["lstat /d/a.txt", "unlink /d/a.txt"],
+    ["lstat /d/a.txt", "lstat /d/a.txt", "unlink /d/a.txt"],
     "remove 应直接作用于项自身路径（fake 必须被调用，否则注入未生效）",
   )
   assert.ok(

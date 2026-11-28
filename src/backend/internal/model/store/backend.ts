@@ -22,7 +22,7 @@ import { d1Driver } from "./driver/d1"
 import { doDriver } from "./driver/do"
 import { mysqlDriver } from "./driver/mysql"
 import { memoryDriver } from "./driver/memory"
-import { mapFormat } from "./format/map"
+import { decodeMapSnapshot, MAP_CONFIG_KEY, mapFormat } from "./format/map"
 import { keyFormat, keyFormatListCompletenessProven } from "./format/key"
 import { sqlFormat } from "./format/sql"
 import { readEnv, readFormat } from "./config"
@@ -325,7 +325,7 @@ export const NO_STORAGE_MESSAGE =
   "Configure one of the following:\n" +
   "  1. EdgeOne Blob (recommended, zero config if the project provides it)\n" +
   "  2. EdgeOne KV: bind a KV namespace to Edge Functions, then set " +
-  "DB_DRIVER=kv (DB_FORMAT=map or key) and JWT_SECRET\n" +
+  "DB_DRIVER=kv (DB_FORMAT=map or key) and EO_KV_PROXY_SECRET\n" +
   "  3. Cloudflare KV / D1: bind the namespace and set DB_DRIVER accordingly\n" +
   "Environment variables to set in the project settings:\n" +
   "  DB_DRIVER=blob | kv | cfkv | d1 | do | mysql\n" +
@@ -423,8 +423,8 @@ const DRIVER_UNAVAILABLE_HINTS: Record<string, string> = {
     "  - Cloudflare Workers: a KV namespace binding named exactly \"KV\" " +
     "(wrangler.jsonc: \"kv_namespaces\": [{ \"binding\": \"KV\" }]);\n" +
     "  - EdgeOne Node Functions: KV is NOT injected into Node functions, so the " +
-    "Edge Function KV proxy must be reachable (known request origin / EO_KV_URLS) " +
-    "and JWT_SECRET (identical on the Edge Function side) must be set.\n" +
+    "Edge Function KV proxy must be reachable at the configured EO_KV_URLS origin " +
+    "and EO_KV_PROXY_SECRET (identical on the Edge Function side) must be set.\n" +
     "If neither applies, use DB_DRIVER=auto, DB_DRIVER=blob (EdgeOne) or " +
     "DB_DRIVER=d1 (Cloudflare).\n",
   d1:
@@ -736,8 +736,7 @@ function bindingSignature(env?: any): string {
     has(env?.DO, g?.DO),
     // mysql
     has(env?.MYSQL_URLS, env?.MYSQL_HOST, p.MYSQL_URLS, p.MYSQL_HOST),
-    // kv 代理（EO_KV_URLS；__requestOrigin 仅作为「代理可用」的地址来源）
-    has(env?.EO_KV_URLS, env?.__requestOrigin),
+    has(env?.EO_KV_URLS, p.EO_KV_URLS),
   ].join("")
 }
 
@@ -791,10 +790,20 @@ export async function getStorageBackend(
  */
 export async function getStoreBackend(env?: any): Promise<StoreBackend> {
   const { driver, format } = await getStorageBackend(env)
+  const cas = driver.compareAndSet?.bind(driver)
+  const conditionalMap = format === mapFormat && driver.name !== "memory" && cas
   return {
     name: driver.name,
     load: (e?: any) => format.load(driver, e),
     save: (data: any, e?: any) => format.save(data, driver, e),
+    ...(conditionalMap && {
+      async readSnapshot(e?: any) {
+        const revision = await driver.get(MAP_CONFIG_KEY, e)
+        return { revision, data: await decodeMapSnapshot(revision, driver, e) }
+      },
+      commitSnapshot: (expected: string | null, revision: string, e?: any) =>
+        conditionalMap(MAP_CONFIG_KEY, expected, revision, e),
+    }),
     isConfigured: (e?: any) => driver.isAvailable(e),
     init: (e?: any) => driver.init(e),
     health: (e?: any) => driver.health(e),
@@ -1008,23 +1017,23 @@ export async function getStoreConfigErrorDetail(
   }
 
   // 选中了 kv 但代理不可用：区分「缺密钥」与「密钥不匹配」。
-  // 后者表现为 HTTP 401 —— 代理已部署，只是 JWT_SECRET 与 Edge Function
+  // 后者表现为 HTTP 401 —— 代理已部署，只是 EO_KV_PROXY_SECRET 与 Edge Function
   // 不一致或被轮换过，需要明确指出来才能排查。
   if (!isKvRequested && String(status?.driver ?? "") === "kv") {
     const kvIssue = checkProxyConfig(env)
     if (kvIssue) return proxyConfigError(kvIssue)
     if (status?.mode === "proxy" && status?.error?.includes("401")) {
       const hint =
-        "KV proxy rejected the internal call (HTTP 401). The JWT_SECRET used " +
+        "KV proxy rejected the internal call (HTTP 401). The EO_KV_PROXY_SECRET used " +
         "by this deployment does not match the one configured on the Edge " +
-        "Functions serving the proxy. Make sure both use the same JWT_SECRET.\n" +
+        "Functions serving the proxy. Make sure both use the same EO_KV_PROXY_SECRET.\n" +
         "Alternatively set EO_KV_URLS to the correct deployment origin."
       log("[DB] KV proxy authentication failed:\n", hint)
       return {
         code: "PROXY_CONFIG",
         message: hint,
         suggestion:
-          "Use the same JWT_SECRET on the Edge Function and this deployment.",
+          "Use the same EO_KV_PROXY_SECRET on the Edge Function and this deployment.",
       }
     }
   }

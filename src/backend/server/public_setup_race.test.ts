@@ -24,6 +24,7 @@ function fakeKv() {
 const kvEnv = (over: any = {}) => ({
   DB_DRIVER: "kv",
   DB_FORMAT: "map",
+  SETUP_TOKEN: "test-setup-token",
   JWT_SECRET: "0123456789abcdef0123456789abcdef",
   KV: fakeKv(),
   ...over,
@@ -40,7 +41,7 @@ const buildApp = () => {
 const setupRequest = (body: Record<string, any>) =>
   ({
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-setup-token": "test-setup-token" },
     body: JSON.stringify(body),
   }) as any
 

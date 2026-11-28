@@ -6,7 +6,7 @@
  * - OPENLIST_DB (别名)
  */
 import type { Driver } from "../types"
-import { buildDdl, KV_SCHEMA_SQLITE } from "../schema"
+import { buildDdl, KV_SCHEMA_SQLITE, sqliteKvCompareAndSet } from "../schema"
 
 /**
  * 判断对象是否具备 D1 绑定接口形态。
@@ -94,6 +94,13 @@ export const d1Driver: Driver = {
 
     await ensureSchema(db, env)
     await db.prepare("DELETE FROM kv WHERE key = ?").bind(key).run()
+  },
+
+  async compareAndSet(key, expected, value, env) {
+    if (expected === null && value === null) return (await d1Driver.get(key, env)) === null
+    const { sql, params } = sqliteKvCompareAndSet(key, expected, value)
+    const rows = await d1Driver.query!(sql, params, env)
+    return rows.length === 1
   },
 
   async list(prefix: string, env?: any): Promise<string[]> {

@@ -277,3 +277,11 @@ export function isWithinUserRoot(
   if (root === "/") return true
   return target === root || target.startsWith(root + "/")
 }
+
+export function getEnabledGuest(db: any) {
+  const allowGuest = (db.settings || []).find((s: any) => s.key === "allow_guest")
+  if (String(allowGuest?.value) === "false") return null
+  return (db.users || []).find(
+    (user: any) => user.username === "guest" && !user.disabled && user.role === 1,
+  ) ?? null
+}

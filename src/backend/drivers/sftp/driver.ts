@@ -8,6 +8,7 @@ import {
 } from "../../internal/driver/base"
 import { SFTPAddition, SFTPFileEntry } from "./types"
 import { SFTPClientWrapper } from "./util"
+import { isNoSuchFileError } from "./util"
 
 export function normalizeSFTPAddition(a: any): SFTPAddition {
   const norm = { ...(a || {}) } as any
@@ -60,6 +61,35 @@ export class SFTPDriver implements StorageDriver {
     await this.client.getSFTP()
   }
 
+  private async assertInsideRoot(path: string, allowMissing = false): Promise<void> {
+    const configuredRoot = cleanPosixPath(this.addition.root_folder_path || "/")
+    const root = cleanPosixPath(await this.client.realpath(configuredRoot))
+    let candidate = path
+    for (;;) {
+      try {
+        const existing = await this.client.lstat(candidate)
+        const resolved = cleanPosixPath(await this.client.realpath(candidate))
+        if (!existing || (root !== "/" && resolved !== root && !resolved.startsWith(`${root}/`))) {
+          throw new Error("[SFTP] Path escapes the configured root")
+        }
+        return
+      } catch (err) {
+        if (!allowMissing || !isNoSuchFileError(err) || candidate === configuredRoot) throw err
+        // A dangling link exists and must not be treated as a missing path.
+        try {
+          await this.client.lstat(candidate)
+        } catch (missing) {
+          if (!isNoSuchFileError(missing)) throw missing
+          const parent = posixDirname(candidate)
+          if (parent === candidate) throw err
+          candidate = parent
+          continue
+        }
+        throw err
+      }
+    }
+  }
+
   private async fileToItem(
     entry: SFTPFileEntry,
     parentDir: string,
@@ -89,6 +119,7 @@ export class SFTPDriver implements StorageDriver {
 
     // Handle symlink
     try {
+      await this.assertInsideRoot(fullPath)
       let target = await this.client.readlink(fullPath)
       if (!target.startsWith("/")) {
         target = posixJoin(parentDir, target)
@@ -126,6 +157,7 @@ export class SFTPDriver implements StorageDriver {
     const dir = cleanPosixPath(
       physicalPath || this.addition.root_folder_path || "/",
     )
+    await this.assertInsideRoot(dir)
     const entries = await this.client.readdir(dir)
 
     const items: FileItem[] = []
@@ -155,6 +187,7 @@ export class SFTPDriver implements StorageDriver {
       }
     }
 
+    await this.assertInsideRoot(targetPath)
     const stats = await this.client.stat(targetPath)
     const isDir = stats.isDirectory()
     const name = targetPath.split("/").filter(Boolean).pop() || "root"
@@ -175,6 +208,7 @@ export class SFTPDriver implements StorageDriver {
 
   async mkdir(_virtualPath: string, physicalPath: string): Promise<void> {
     const dir = cleanPosixPath(physicalPath)
+    await this.assertInsideRoot(dir, true)
     await this.client.mkdirAll(dir)
   }
 
@@ -185,6 +219,8 @@ export class SFTPDriver implements StorageDriver {
   ): Promise<void> {
     const src = cleanPosixPath(physicalPath)
     const dst = posixJoin(posixDirname(src), newName)
+    await this.assertInsideRoot(src)
+    await this.assertInsideRoot(dst, true)
     await this.client.rename(src, dst)
   }
 
@@ -195,7 +231,9 @@ export class SFTPDriver implements StorageDriver {
   ): Promise<void> {
     // physicalPath 已是目标项自身的物理路径（op/storage.ts 逐项解析后传入），
     // 参数即项路径，不得再拼 name，否则指向 <item>/<name> 导致静默删除失败。
-    await this.client.removeRecursive(cleanPosixPath(physicalPath))
+    const target = cleanPosixPath(physicalPath)
+    await this.assertInsideRoot(target, true)
+    await this.client.removeRecursive(target)
   }
 
   async move(
@@ -207,7 +245,11 @@ export class SFTPDriver implements StorageDriver {
   ): Promise<void> {
     // srcPhys/dstPhys 已是源/目标项自身的物理路径，参数即项路径，
     // 不得再拼 name，否则源/目标会错位到 <item>/<name>。
-    await this.client.rename(cleanPosixPath(srcPhys), cleanPosixPath(dstPhys))
+    const source = cleanPosixPath(srcPhys)
+    const target = cleanPosixPath(dstPhys)
+    await this.assertInsideRoot(source)
+    await this.assertInsideRoot(target, true)
+    await this.client.rename(source, target)
   }
 
   async copy(
@@ -226,6 +268,7 @@ export class SFTPDriver implements StorageDriver {
     content: Uint8Array,
   ): Promise<void> {
     const target = cleanPosixPath(physicalPath)
+    await this.assertInsideRoot(target, true)
     await this.client.mkdirAll(posixDirname(target))
     await this.client.writeFile(target, content)
   }
@@ -235,6 +278,7 @@ export class SFTPDriver implements StorageDriver {
     options?: { start?: number; end?: number },
   ): Promise<any> {
     const target = cleanPosixPath(physicalPath)
+    await this.assertInsideRoot(target)
     return this.client.createReadStream(target, options)
   }
 }

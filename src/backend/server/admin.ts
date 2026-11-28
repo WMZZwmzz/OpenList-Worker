@@ -2917,6 +2917,20 @@ const driverConfigs: Record<string, any> = {
         help: "FTP host:port (e.g. 127.0.0.1:21)",
       },
       {
+        name: "explicit_tls",
+        type: "bool",
+        default: "false",
+        required: false,
+        help: "Use explicit FTPS (AUTH TLS) with verified certificates and encrypted transfers",
+      },
+      {
+        name: "tls_ca",
+        type: "text",
+        default: "",
+        required: false,
+        help: "Optional PEM CA certificate for an explicit FTPS server with a private CA",
+      },
+      {
         name: "username",
         type: "string",
         default: "",

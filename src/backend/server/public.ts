@@ -1,5 +1,7 @@
 import { Hono } from "hono"
+import { timingSafeEqual } from "hono/utils/buffer"
 import {
+  copyDbSnapshot,
   ensureEncryptionSecret,
   getDb,
   getDbLoadError,
@@ -17,6 +19,11 @@ import {
   readDriver,
   readFormat,
 } from "../internal/model/store/backend"
+import {
+  InitializationInProgressError,
+  withInitializationClaim,
+} from "../internal/model/store/security-record"
+import { allocateUserId } from "../internal/model/user-id"
 import { setUserPassword } from "../pkg/password"
 // 脱敏 / 截断 / 摘要 / 建议组装：与全局 503 拦截（index.ts）共用同一套规则
 import { reasonLines, redact } from "./storage-error"
@@ -93,8 +100,8 @@ function initIssueText(
       return {
         summary: "KV 代理配置错误 / KV proxy configuration error",
         suggestion:
-          "检查 EO_KV_URLS，或改用 DB_DRIVER=auto / " +
-          "Check EO_KV_URLS, or use DB_DRIVER=auto",
+          "检查 EO_KV_URLS 和 EO_KV_PROXY_SECRET，或改用 DB_DRIVER=auto / " +
+          "Check EO_KV_URLS and EO_KV_PROXY_SECRET, or use DB_DRIVER=auto",
       }
     case "UNKNOWN_DRIVER":
       return {
@@ -619,6 +626,20 @@ publicRouter.get("/offline_download_tools", (c) => {
   })
 })
 
+function publicPluginUrl(value: unknown): string {
+  if (typeof value !== "string" || !value) return ""
+  try {
+    const url = new URL(value, "https://openlist.invalid")
+    if (url.protocol !== "https:" && url.protocol !== "http:") return ""
+    if (value.startsWith("/") && !value.startsWith("//") && url.origin === "https://openlist.invalid") {
+      return url.pathname
+    }
+    return /^[a-z]+:\/\//i.test(value) ? `${url.origin}${url.pathname}` : ""
+  } catch {
+    return ""
+  }
+}
+
 publicRouter.get("/plugins", async (c) => {
   const db = await getDb(c.env)
   const plugins = db.plugins || []
@@ -639,7 +660,29 @@ publicRouter.get("/plugins", async (c) => {
           : values
             ? []
             : values
-      return { ...p, config_values: redacted }
+      return {
+        id: p.id,
+        name: p.name,
+        description: p.description,
+        version: p.version,
+        author: p.author,
+        type: p.type,
+        enabled: p.enabled,
+        homepage: publicPluginUrl(p.homepage),
+        repository: publicPluginUrl(p.repository),
+        icon: publicPluginUrl(p.icon),
+        entry_url: publicPluginUrl(p.entry_url),
+        script_content: p.script_content,
+        style_content: p.style_content,
+        script_sha256: p.script_sha256,
+        style_sha256: p.style_sha256,
+        permissions: p.permissions,
+        high_privilege: p.high_privilege,
+        target_hooks: p.target_hooks,
+        is_builtin: p.is_builtin,
+        tags: p.tags,
+        config_values: redacted,
+      }
     })
   return c.json({
     code: 200,
@@ -652,11 +695,9 @@ publicRouter.get("/plugins", async (c) => {
 //
 // 注意 env 与 process.env 都要看：Cloudflare Workers 走 env，本地/容器走
 // process.env；两者优先级与 auth.ts 的 getOrInitUsers 保持一致。
-function adminPassConfigured(env: any): boolean {
-  const fromEnv = env?.ADMIN_PASS
-  const fromProc =
-    typeof process !== "undefined" ? (process as any).env?.ADMIN_PASS : ""
-  return String(fromEnv || fromProc || "").trim() !== ""
+function deploymentSetting(env: any, key: "ADMIN_PASS" | "SETUP_TOKEN"): string {
+  const value = env?.[key] || (typeof process !== "undefined" ? process.env?.[key] : "")
+  return typeof value === "string" ? value : ""
 }
 
 // 系统是否已初始化：存在已设置密码的管理员账号即为已初始化。
@@ -685,7 +726,7 @@ publicRouter.get("/init_status", async (c) => {
     // 意图）：未配置时不调用，避免每次轮询都尝试写入一份未初始化的占位库。
     // getOrInitUsers 本身是幂等的：已初始化（admin 密码已是合法哈希）时
     // 不做任何写入。
-    if (adminPassConfigured(c.env)) {
+    if (deploymentSetting(c.env, "ADMIN_PASS")) {
       try {
         const { getOrInitUsers } = await import("./auth")
         await getOrInitUsers(c.env)
@@ -742,33 +783,22 @@ publicRouter.get("/init_status", async (c) => {
   })
 })
 
-/**
- * /init/setup 的进程内互斥（F-039）。
- *
- * 历史实现是「getDb → 检查无 role=2 管理员 → 多个 await（ensureEncryptionSecret
- * / setUserPassword）→ push → saveDb」，检查与写入之间没有任何锁。同一 isolate
- * 内的并发请求共享同一个 db 对象（db.ts 的 1s TTL 缓存 + inflight 去重），因此
- * 都会在任何人 push 之前通过「未初始化」检查，随后各自创建一个 role=2 管理员。
- * 这把 promise 链锁把「复核 + 创建 + 落库」串行化，并在锁内重新查重。
- *
- * 边界：跨 isolate 的并发仍依赖存储层的 last-write-wins（没有 CAS/事务可用）；
- * 这里保证单实例内不会出现多个管理员，且锁内复核会让后来者直接收到「已初始化」。
- */
-let setupLock: Promise<void> = Promise.resolve()
-async function withSetupLock<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = setupLock
-  let release!: () => void
-  setupLock = new Promise<void>((resolve) => (release = resolve))
-  await prev
-  try {
-    return await fn()
-  } finally {
-    release()
-  }
-}
-
 // 执行系统初始化：创建管理员账号并设置站点名称等初始参数。
 publicRouter.post("/init/setup", async (c) => {
+  if (deploymentSetting(c.env, "ADMIN_PASS")) {
+    return c.json(
+      { code: 403, message: "Automatic setup is enabled via ADMIN_PASS", data: null },
+      403,
+    )
+  }
+  const token = deploymentSetting(c.env, "SETUP_TOKEN").trim()
+  const provided = c.req.header("X-Setup-Token") || ""
+  if (!token || !provided || !(await timingSafeEqual(token, provided))) {
+    return c.json(
+      { code: 403, message: "Valid X-Setup-Token required. Configure SETUP_TOKEN or use ADMIN_PASS.", data: null },
+      403,
+    )
+  }
   const body = await c.req.json().catch(() => ({}))
   const username = String(body.username || "admin").trim()
   const password = String(body.password || "").trim()
@@ -813,7 +843,6 @@ publicRouter.post("/init/setup", async (c) => {
   }
 
   const db = await getDb(c.env)
-  if (!db.users) db.users = []
   // 安全护栏：只在「读取持久化后端**失败**」时拒绝初始化。
   //
   // loadDb() 对两种「db 不可信」给出了不同信号，必须分别对待：
@@ -884,7 +913,7 @@ publicRouter.post("/init/setup", async (c) => {
     )
   }
 
-  const existing = db.users.find((u: any) => u.role === 2)
+  const existing = (db.users || []).find((u: any) => u.role === 2)
 
   if (existing && String(existing.password || "").trim() !== "") {
     return c.json(
@@ -895,12 +924,18 @@ publicRouter.post("/init/setup", async (c) => {
 
   // 复核 + 创建 + 落库必须在同一把锁内完成（F-039）：锁内重新取 db 并复查
   // 「是否已存在带密码的 role=2 用户」，后来者直接得到 400，而不是再建一个管理员。
-  const outcome = await withSetupLock(async () => {
-    const latest = await getDb(c.env)
+  const outcome = await withInitializationClaim(c.env, async (markPersisted) => {
+    const latest = copyDbSnapshot(await getDb(c.env, { fresh: true }))
+    if (getDbLoadError() || isDbSealedReadUntrusted()) {
+      return { error: "Unable to confirm that the database is uninitialized" } as const
+    }
     if (!latest.users) latest.users = []
     const current = latest.users.find((u: any) => u.role === 2)
     if (current && String(current.password || "").trim() !== "") {
       return { initialized: true as const }
+    }
+    if (latest.users.some((user: any) => user !== current && user.username === username)) {
+      return { usernameTaken: true as const }
     }
 
     // 初始化阶段：确保**共享密钥**存在（JWT 签名 + DB_CIPHER 启用时的字段加密）。
@@ -912,7 +947,9 @@ publicRouter.post("/init/setup", async (c) => {
     // JWT 令牌签名仍然需要一把跨实例/跨冷启动一致的密钥：如果运维没有通过环境
     // 变量 JWT_SECRET 提供，就必须在这里生成并持久化，否则每个实例/每次冷启动
     // 都会各生成一把随机密钥，导致令牌随机失效。因此这里无条件调用。
-    await ensureEncryptionSecret(c.env)
+    if (!(await ensureEncryptionSecret(c.env))) {
+      return { error: "Unable to initialize the shared signing key" } as const
+    }
 
     if (current) {
       // admin 账号已存在但尚未设置密码（未初始化）：直接更新
@@ -921,7 +958,8 @@ publicRouter.post("/init/setup", async (c) => {
     } else {
       // 首次创建 admin 账号（Go User.SetPassword 双层哈希）
       const admin: any = {
-        id: 1,
+        id: latest.users.some((user: any) => Number(user.id) === 1)
+          ? await allocateUserId(latest, c.env) : 1,
         username,
         password: "",
         role: 2,
@@ -960,10 +998,25 @@ publicRouter.post("/init/setup", async (c) => {
     // 因此显式 force；此时 db 已包含新建的管理员用户，本身也不再是空壳。
     // 注意必须保存锁内重读的 latest（而非锁外的 db），否则 F-039 的竞态
     // 复查形同虚设。
-    await saveDb(latest, c.env, { force: true })
+    if (!(await saveDb(latest, c.env, { force: true }))) {
+      return { error: "Unable to persist the administrator account" } as const
+    }
+    markPersisted()
     return { initialized: false as const }
+  }).catch((error: unknown) => {
+    if (error instanceof InitializationInProgressError) return { busy: true as const }
+    throw error
   })
 
+  if ("busy" in outcome) {
+    return c.json({ code: 409, message: "Database initialization is already in progress", data: null }, 409)
+  }
+  if ("usernameTaken" in outcome) {
+    return c.json({ code: 400, message: "Username already in use", data: null }, 400)
+  }
+  if (outcome.error) {
+    return c.json({ code: 503, message: outcome.error, data: null }, 503)
+  }
   if (outcome.initialized) {
     return c.json(
       { code: 400, message: "system has already been initialized", data: null },

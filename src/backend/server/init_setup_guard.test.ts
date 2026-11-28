@@ -46,6 +46,7 @@ function kvEnv(overrides: any = {}) {
   return {
     DB_DRIVER: "kv",
     DB_FORMAT: "map",
+    SETUP_TOKEN: "test-setup-token",
     JWT_SECRET: "0123456789abcdef0123456789abcdef",
     KV: fakeKv(),
     ...overrides,
@@ -55,7 +56,7 @@ function kvEnv(overrides: any = {}) {
 const setupRequest = (body: Record<string, any>) =>
   ({
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-setup-token": "test-setup-token" },
     body: JSON.stringify(body),
   }) as any
 
@@ -92,6 +93,25 @@ test("init/setup：全新空存储首次初始化必须成功并真正落盘", a
   assert.equal(statusJson.data.ready, true)
 })
 
+test("manual setup requires the deployment token and is unavailable during automatic setup", async () => {
+  const app = buildApp()
+  const env = kvEnv()
+  const body = { username: "admin", password: "test-password" }
+  const unauthorized = setupRequest(body)
+  delete unauthorized.headers["x-setup-token"]
+  for (const request of [unauthorized, {
+    ...setupRequest(body),
+    headers: { "Content-Type": "application/json", "X-Setup-Token": "incorrect" },
+  }]) {
+    const res = await app.request("/api/public/init/setup", request, env)
+    assert.equal(res.status, 403)
+  }
+  const automatic = { ...env, ADMIN_PASS: "automatic-password" }
+  const res = await app.request("/api/public/init/setup", setupRequest(body), automatic)
+  assert.equal(res.status, 403)
+  assert.equal(env.KV.__store.has("openlist_config"), false)
+})
+
 test("init/setup：读取持久化后端失败时必须拒绝（不得用空壳覆盖真实配置）", async () => {
   const env: any = kvEnv({
     KV: fakeKv({
@@ -116,7 +136,7 @@ test("init_status：配置 ADMIN_PASS 时，安装页轮询即可完成初始化
   // 每个用例使用独立 env；模块级快照需要显式复位，否则会命中上一个用例
   // 已初始化的库（A-02 修复后 ADMIN_PASS 不再每次重置已初始化密码）。
   __resetDbCacheForTest()
-  const env: any = kvEnv({ ADMIN_PASS: "auto-init-pass" })
+  const env: any = kvEnv({ ADMIN_PASS: "auto-init-pass", JWT_SECRET: "" })
 
   const res = await buildApp().request(
     "/api/public/init_status",
@@ -130,6 +150,7 @@ test("init_status：配置 ADMIN_PASS 时，安装页轮询即可完成初始化
     true,
     "ADMIN_PASS must take effect on the init page (issue #62 现象 2)",
   )
+  assert.equal(json.data.ready, true)
   assert.equal(
     env.KV.__store.has("openlist_config"),
     true,

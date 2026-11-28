@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { Hono } from "hono"
 import { __resetDbCacheForTest, readPersistedSecret, saveDb } from "../internal/model/db"
+import { encodeKeyPart } from "../internal/model/store/keycodec"
 import {
   STATIC_API_TOKEN_USER_ID,
   getUserFromContext,
@@ -85,13 +86,8 @@ test("F-045: 同实例并发注销不会互相覆盖持久化黑名单", async (
   const jtis = ["f045-a", "f045-b", "f045-c", "f045-d"]
   await Promise.all(jtis.map((jti) => revokeToken(jti, exp, env)))
 
-  const raw = await readPersistedSecret(env, "openlist_revoked_tokens")
-  const arr = JSON.parse(String(raw)) as Array<{ jti: string; exp: number }>
   for (const jti of jtis) {
-    assert.ok(
-      arr.some((i) => i.jti === jti),
-      `并发注销的 ${jti} 必须仍在持久化黑名单里（历史实现会丢更新）`,
-    )
+    assert.equal(await readPersistedSecret(env, `openlist_revoked_jti_${encodeKeyPart(jti)}`), String(exp))
   }
 })
 

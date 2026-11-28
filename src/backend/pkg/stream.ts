@@ -92,19 +92,26 @@ export function bufferToStream(
  */
 export async function streamToBuffer(
   stream: ReadableStream<Uint8Array>,
+  maxBytes = Infinity,
 ): Promise<Uint8Array> {
   const chunks: Uint8Array[] = []
+  let totalLength = 0
   const reader = stream.getReader()
   try {
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
-      if (value) chunks.push(value)
+      if (!value) continue
+      totalLength += value.byteLength
+      if (totalLength > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error("Response exceeds byte limit")
+      }
+      chunks.push(value)
     }
   } finally {
     reader.releaseLock()
   }
-  const totalLength = chunks.reduce((sum, c) => sum + c.length, 0)
   const result = new Uint8Array(totalLength)
   let offset = 0
   for (const chunk of chunks) {

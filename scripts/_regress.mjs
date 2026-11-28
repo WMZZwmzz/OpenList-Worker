@@ -13,6 +13,7 @@ const jsonMod = await import("../src/backend/internal/model/store/json.ts")
 const { encrypt, decrypt } = await import("../src/backend/pkg/crypto.ts")
 
 const JWT_SECRET = "jwt-secret-32-characters-long!!"
+const EO_KV_PROXY_SECRET = "kv-service-only-test-credential"
 const ENC_PREFIX = "enc:v1:"
 const KV_RE = /^[A-Za-z0-9_]+$/
 const results = []
@@ -38,7 +39,7 @@ const server = http.createServer(async (req, res) => {
     headers: { get: (k) => req.headers[String(k).toLowerCase()] ?? null },
     json: async () => JSON.parse(raw || "{}"),
   }
-  const auth = await proxy.authorize(request, { JWT_SECRET })
+  const auth = await proxy.authorize(request, { EO_KV_PROXY_SECRET })
   let status = 200
   let body
   if (!auth.ok) {
@@ -158,11 +159,11 @@ try {
   let e3 = false
   try { await backendMod.getStorageBackend({ DB_DRIVER: "bogus" }) } catch (x) { e3 = String(x.message).includes("Unknown DB_DRIVER") }
   check("未知驱动 → 抛错", e3)
-  const ok = await backendMod.getStorageBackend({ DB_DRIVER: "kv", DB_FORMAT: "key", JWT_SECRET, __requestOrigin: origin })
+  const ok = await backendMod.getStorageBackend({ DB_DRIVER: "kv", DB_FORMAT: "key", JWT_SECRET, EO_KV_PROXY_SECRET, EO_KV_URLS: origin })
   check("显式 kv 可用 → 成功", ok.driver.name === "kv")
 
   console.log("=== G. 代理端到端（RESP 陷阱）===")
-  const envP = { DB_DRIVER: "kv", DB_FORMAT: "key", KV: respClient, JWT_SECRET, __requestOrigin: origin }
+  const envP = { DB_DRIVER: "kv", DB_FORMAT: "key", KV: respClient, JWT_SECRET, EO_KV_PROXY_SECRET, EO_KV_URLS: origin }
   const st = await backendMod.getStoreStatus(envP)
   check("driver=kv format=key", st.driver === "kv" && st.format === "key")
   check("无 configError", !st.configError)
@@ -173,11 +174,11 @@ try {
   check("代理 save/load 正常", ld?.users?.[0]?.username === "admin")
 
   console.log("=== H. 配置错误透出 ===")
-  const ce1 = (await backendMod.getStoreConfigErrorDetail({ __requestOrigin: origin })).message
+  const ce1 = (await backendMod.getStoreConfigErrorDetail({ __requestContext: { platform: "edgeone" } })).message
   check("worker 无存储错误", typeof ce1 === "string" && ce1.includes("No storage backend"))
   const ce2 = (await backendMod.getStoreConfigErrorDetail({ DB_DRIVER: "kv", KV: respClient })).message
-  check("KV 缺密钥错误（精确）", typeof ce2 === "string" && ce2.includes("JWT_SECRET"), String(ce2).slice(0, 50))
-  const ce3 = (await backendMod.getStoreConfigErrorDetail({ DB_DRIVER: "kv", KV: respClient, JWT_SECRET, __requestOrigin: origin })).message
+  check("KV 缺密钥错误（精确）", typeof ce2 === "string" && ce2.includes("EO_KV_PROXY_SECRET"), String(ce2).slice(0, 50))
+  const ce3 = (await backendMod.getStoreConfigErrorDetail({ DB_DRIVER: "kv", KV: respClient, JWT_SECRET, EO_KV_PROXY_SECRET, EO_KV_URLS: origin })).message
   check("配置完整 → null", ce3 === null)
 
   console.log("=== I. 绑定形态 ===")
@@ -192,23 +193,23 @@ try {
   })
   // 完整密钥 → 通过
   const okFull = await proxy.authorize(
-    mkReq({ "X-Internal-Call": JWT_SECRET }),
-    { JWT_SECRET },
+    mkReq({ "X-Internal-Call": EO_KV_PROXY_SECRET }),
+    { EO_KV_PROXY_SECRET },
   )
   check("完整密钥 → internal 通过", okFull.ok === true && okFull.mode === "internal")
   // 仅前 16 位（历史实现）→ 必须拒绝
   const okTrunc = await proxy.authorize(
-    mkReq({ "X-Internal-Call": JWT_SECRET.slice(0, 16) }),
-    { JWT_SECRET },
+    mkReq({ "X-Internal-Call": EO_KV_PROXY_SECRET.slice(0, 16) }),
+    { EO_KV_PROXY_SECRET },
   )
   check("截断密钥 → 拒绝", okTrunc.ok === false)
   // 空/错误密钥 → 拒绝
-  const okEmpty = await proxy.authorize(mkReq({ "X-Internal-Call": "" }), { JWT_SECRET })
+  const okEmpty = await proxy.authorize(mkReq({ "X-Internal-Call": "" }), { EO_KV_PROXY_SECRET })
   check("空密钥 → 拒绝", okEmpty.ok === false)
   // 内部头带入但不匹配时，不得回退到用户鉴权
   const okMix = await proxy.authorize(
     mkReq({ "X-Internal-Call": "wrong", Authorization: "Bearer whatever" }),
-    { JWT_SECRET },
+    { EO_KV_PROXY_SECRET },
   )
   check("错误内部头 → 不回退用户鉴权", okMix.ok === false)
 
@@ -222,8 +223,8 @@ try {
   check("相对路径 → 拒绝", sanitize("/kv-get", {}) === null)
   check("非法串 → 拒绝", sanitize("not a url", {}) === null)
   check(
-    "显式 EO_KV_URLS 的 http 允许",
-    sanitize("http://192.168.1.5:8787", { EO_KV_URLS: "http://192.168.1.5:8787" }) === "http://192.168.1.5:8787",
+    "非回环 EO_KV_URLS 必须使用 HTTPS",
+    sanitize("http://192.168.1.5:8787") === null,
   )
   check("末尾斜杠归一化", sanitize("https://ok.com/", {}) === "https://ok.com")
 

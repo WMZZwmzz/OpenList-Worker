@@ -144,6 +144,8 @@ export interface MediaAppKey {
   prefix: string
   /** SHA-256(token)，用于 Emby / Subsonic apiKey 校验 */
   secret: string
+  account_stamp?: string
+  revoked_at?: string
   /** AES-GCM 密文（JWT secret 派生密钥），用于 Subsonic token 认证 */
   enc?: string
   /** 明文 token（仅旧数据兼容；新数据不写） */
@@ -183,6 +185,10 @@ export interface EmbyDevice {
   created_at: string
   /** 通过应用密钥认证时为对应 key，否则为 0 */
   app_key_id?: number
+  app_key_digest?: string
+  account_stamp?: string
+  expires_at?: string
+  revoked_at?: string
 }
 
 export interface MediaPlayQueue {

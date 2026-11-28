@@ -1,6 +1,10 @@
 import { Hono } from "hono"
+import { deleteCookie, getCookie, setCookie } from "hono/cookie"
 import { sign } from "hono/jwt"
 import { getDb, saveDb } from "../internal/model/db"
+import { allocateUserId } from "../internal/model/user-id"
+import { encodeKeyPart } from "../internal/model/store/keycodec"
+import { saveSecurityRecord, takeSecurityRecord } from "../internal/model/store/security-record"
 import { getJwtSecret } from "./middlewares"
 import { generateRandomPassword, issueOtpPendingToken } from "./auth"
 import { clientIpFromContext } from "../pkg/client-ip"
@@ -18,14 +22,12 @@ import { assertSafeUrl } from "../pkg/http"
  *
  * 两种模式：
  *  - 默认（弹窗）：回调后 postMessage 回传 { token | sso_id } 给 opener 并关闭。
- *  - 兼容模式：redirect 到 /@login?token=... 或 /@manage?sso_id=...。
+ *  - 兼容模式：redirect 到 /@login?code=... 或 /@manage?sso_id=...。
  */
 
 export const ssoRouter = new Hono()
 
 const STATE_EXPIRE_MS = 5 * 60 * 1000
-/** 本地 state 表容量上限：未消费的记录必须有界（F-035）。 */
-const STATE_MAX_ENTRIES = 1000
 /**
  * 持久化键前缀。OAuth state 必须能跨实例校验：/sso 的 302 与 sso_callback 在
  * 无会话亲和的运行时（CF Workers / EdgeOne）经常落到不同 isolate，只存内存会
@@ -38,44 +40,7 @@ interface StateRecord {
   /** OIDC 的 nonce：回调时必须与 id_token 里的 nonce 一致（M-5） */
   nonce?: string
 }
-const stateStore = new Map<string, StateRecord>()
-
-/** 过期条目与超量条目清扫（按插入顺序淘汰最旧），长期驻留进程也不会无界增长。 */
-function pruneStateStore(now = Date.now()): void {
-  for (const [k, v] of stateStore) {
-    if (v.exp <= now) stateStore.delete(k)
-  }
-  while (stateStore.size > STATE_MAX_ENTRIES) {
-    const oldest = stateStore.keys().next().value
-    if (oldest === undefined) break
-    stateStore.delete(oldest)
-  }
-}
-
-/** best-effort 写持久化副本；无持久化后端时退化为单实例内存语义。 */
-async function persistState(
-  env: any,
-  key: string,
-  rec: StateRecord,
-): Promise<void> {
-  try {
-    const { writePersistedSecret } = await import("../internal/model/db")
-    await writePersistedSecret(env, STATE_KV_PREFIX + key, JSON.stringify(rec))
-  } catch {
-    // 无持久化后端
-  }
-}
-
-/** 消费即删：无论命中的是内存还是持久化副本，两份都要清掉。 */
-async function clearPersistedState(env: any, key: string): Promise<void> {
-  try {
-    const { writePersistedSecret } = await import("../internal/model/db")
-    await writePersistedSecret(env, STATE_KV_PREFIX + key, "")
-  } catch {
-    // 无持久化后端
-  }
-}
-
+const stateKey = (client: string, state: string) => STATE_KV_PREFIX + encodeKeyPart(client) + "_" + state
 function getSetting(db: any, key: string, def = ""): string {
   const item = (db.settings || []).find((s: any) => s.key === key)
   if (!item || item.value === undefined || item.value === null) return def
@@ -102,42 +67,13 @@ function clientIpOf(c: any): string {
 const SSO_STATE_COOKIE = "ol_sso_state"
 
 function setSsoStateCookie(c: any, state: string): void {
-  try {
-    c.cookie(SSO_STATE_COOKIE, state, {
-      httpOnly: true,
-      sameSite: "Lax",
-      path: "/",
-      maxAge: 300, // 与 STATE_EXPIRE_MS 对齐
-      secure: String(new URL(c.req.url).protocol) === "https:",
-    })
-  } catch {
-    // 极端运行时（无 cookie API）退化为仅 IP 绑定，不阻断登录流程
-  }
-}
-
-/**
- * M-4：回调侧的双提交校验。浏览器流程必然先经 /api/auth/sso 种下 cookie，
- * 因此「拿别人的回调 URL 来打」的请求缺少匹配 cookie，直接拒绝。
- * 仅当请求方看起来不是浏览器（无任何 Cookie 头）时放行并依赖 IP 绑定——
- * 兼容 curl / 无 cookie 环境的正常自测，同时攻击者伪造的跨会话回调
- * （浏览器发起）仍会被拦住。
- */
-function verifySsoStateCookie(c: any, state: string): boolean {
-  try {
-    const cookieHeader = c.req.header("Cookie")
-    if (!cookieHeader) return true // 非浏览器客户端：退回 IP 绑定
-    const hit = String(cookieHeader)
-      .split(";")
-      .map((p) => p.trim())
-      .find((p) => p.startsWith(`${SSO_STATE_COOKIE}=`))
-    // A-41：浏览器带了 Cookie 头但没有本应用的 state cookie，说明这是一次
-    // 跨站构造的回调（例如攻击者把自己的 state 链接发给受害者），必须拒绝。
-    // 历史实现这里返回 true，state 双提交形同虚设 → 登录 CSRF。
-    if (!hit) return false
-    return hit.slice(SSO_STATE_COOKIE.length + 1) === state
-  } catch {
-    return true
-  }
+  setCookie(c, SSO_STATE_COOKIE, state, {
+    httpOnly: true,
+    sameSite: "Lax",
+    path: "/",
+    maxAge: STATE_EXPIRE_MS / 1000,
+    secure: new URL(c.req.url).protocol === "https:",
+  })
 }
 
 function apiOrigin(c: any): string {
@@ -160,54 +96,27 @@ async function generateState(
     exp: Date.now() + STATE_EXPIRE_MS,
     nonce,
   }
-  const key = `${clientId}_${state}`
-  pruneStateStore()
-  stateStore.set(key, rec)
-  // 双写：本实例立即可用 + 其它实例/后续请求可经持久化后端校验
-  await persistState(env, key, rec)
+  await saveSecurityRecord(env, stateKey(clientId, state), JSON.stringify(rec), rec.exp)
   return state
 }
 
-/**
- * 单次消费：无论校验成功与否都删除记录（内存 + 持久化两份），防止 state 重放。
- */
 async function consumeState(
   env: any,
   clientId: string,
   ip: string,
   state: string,
 ): Promise<StateRecord | null> {
-  // generateState 用 randomHex(16) 签发 32 位小写 hex。形状不符的 state 不可能是
-  // 本服务签发的，直接拒绝可以避免任意伪造 state 触发两次存储往返（放大面）。
   if (!/^[0-9a-f]{32}$/.test(state)) return null
-  const key = `${clientId}_${state}`
-  let rec = stateStore.get(key)
-  if (rec) {
-    // 内存命中：读取即删除
-    stateStore.delete(key)
-  } else {
-    // 内存未命中：可能是另一实例签发的 state，读持久化副本
-    try {
-      const { readPersistedSecret } = await import("../internal/model/db")
-      const raw = await readPersistedSecret(env, STATE_KV_PREFIX + key)
-      if (raw) {
-        const parsed = JSON.parse(String(raw))
-        if (parsed && typeof parsed.exp === "number") rec = parsed
-      }
-    } catch {
-      rec = undefined
-    }
+  try {
+    const raw = await takeSecurityRecord(env, stateKey(clientId, state))
+    if (!raw) return null
+    const rec = JSON.parse(raw) as StateRecord
+    if (rec.ip !== ip || !Number.isFinite(rec.exp) || rec.exp <= Date.now()) return null
+    return rec
+  } catch {
+    return null
   }
-  if (rec) {
-    // 两份存储一起作废（命中哪一份都不能留下另一份供重放）
-    await clearPersistedState(env, key)
-  }
-  stateStore.delete(key)
-  if (!rec) return null
-  if (rec.ip !== ip || !(Number(rec.exp) > Date.now())) return null
-  return rec
 }
-
 async function verifyState(
   env: any,
   clientId: string,
@@ -393,9 +302,7 @@ async function autoRegister(
   if (db.users.some((u: any) => u.username === uname)) {
     uname = `${uname}_${ssoId}`
   }
-  const id = db.users.length
-    ? Math.max(...db.users.map((u: any) => Number(u.id) || 0)) + 1
-    : 1
+  const id = await allocateUserId(db, env)
   // L-12（2026-10-30 审查）：新 SSO 用户的默认目录/权限来自管理员设置
   // （sso_default_dir / sso_default_permission），而不是写死全站根目录——
   // 否则每个 SSO 自动注册用户默认获得全站根目录读权限。
@@ -422,45 +329,25 @@ async function autoRegister(
   return user
 }
 
-function postMessageHtml(field: string, value: string): string {
-  // 同时转义反斜杠与引号：只处理 < > 时，含 `"` 的值可以提前闭合字符串字面量，
-  // 在这个「由本应用同源提供」的页面里注入任意脚本。
-  const safe = String(value)
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"')
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-  return `<!DOCTYPE html>
-<head></head>
-<body>
-<script>
-window.opener.postMessage({"${field}":"${safe}"}, window.location.origin)
-window.close()
-</script>
-</body>`
-}
-
-/**
- * 同源 postMessage 回传任意 JSON 载荷（用于 2FA 待兑换流程：opener 需要同时
- * 拿到 `otp_required` 标记与待兑换令牌）。
- *
- * 转义 `<`/`>`/`&` 与行分隔符，避免载荷内容提前闭合 <script> 或破坏 JS 字面量。
- */
-function postMessageJson(payload: Record<string, unknown>): string {
+function popupResponse(c: any, payload: Record<string, unknown>): Response {
+  const nonce = randomHex(16)
   const json = JSON.stringify(payload)
     .replace(/</g, "\\u003c")
     .replace(/>/g, "\\u003e")
     .replace(/&/g, "\\u0026")
     .replace(/\u2028/g, "\\u2028")
     .replace(/\u2029/g, "\\u2029")
-  return `<!DOCTYPE html>
+  return c.html(`<!DOCTYPE html>
 <head></head>
 <body>
-<script>
+<script nonce="${nonce}">
 window.opener.postMessage(${json}, window.location.origin)
 window.close()
 </script>
-</body>`
+</body>`, 200, {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'`,
+  })
 }
 
 // GET /api/auth/sso?method=sso_get_token | get_sso_id
@@ -573,6 +460,9 @@ ssoRouter.get("/sso_callback", async (c) => {
     // 因此 OIDC 分支不再重复校验。缺少这一步的非 OIDC 平台可被用于登录 CSRF。
     // 返回值里还带着 OIDC 的 nonce，供下面校验 id_token（M-5）。
     const reqState = c.req.query("state") || ""
+    if (!reqState || getCookie(c, SSO_STATE_COOKIE) !== reqState) {
+      return c.text("state cookie mismatch", 400)
+    }
     const stateRec = await consumeState(
       c.env,
       clientId,
@@ -582,11 +472,7 @@ ssoRouter.get("/sso_callback", async (c) => {
     if (!stateRec) {
       return c.text("incorrect or expired state parameter", 400)
     }
-    // M-4：双提交 cookie 校验（签发时种下的 HttpOnly cookie 必须与 state 一致；
-    // 无 cookie 的非浏览器客户端退回 IP 绑定）。
-    if (!verifySsoStateCookie(c, reqState)) {
-      return c.text("state cookie mismatch", 400)
-    }
+    deleteCookie(c, SSO_STATE_COOKIE, { path: "/" })
 
     let tokenUrl: string
     let userUrl: string
@@ -751,7 +637,7 @@ ssoRouter.get("/sso_callback", async (c) => {
           302,
         )
       }
-      return c.html(postMessageHtml("sso_id", userID))
+      return popupResponse(c, { sso_id: userID })
     }
 
     // sso_get_token
@@ -776,38 +662,12 @@ ssoRouter.get("/sso_callback", async (c) => {
     // 待兑换令牌，前端拿到 otp_required 后向 POST /api/auth/otp/login 兑换。
     if (user.otp_secret) {
       const pending = await issueOtpPendingToken(user, c)
-      if (useCompat) {
-        // 兼容模式沿用「令牌放 URL」的既有契约（M-5 的 URL 契约改造已按决策
-        // 跳过）：pending 令牌 5 分钟过期、且不兑换 TOTP 就拿不到任何业务权限。
-        return c.redirect(
-          `${apiOrigin(c)}/@login?otp_required=1&token=${encodeURIComponent(pending)}`,
-          302,
-        )
-      }
-      return c.html(postMessageJson({ otp_required: true, token: pending }))
+      const payload = { otp_required: true, token: pending }
+      return useCompat ? redirectWithSsoCode(c, payload) : popupResponse(c, payload)
     }
 
     const token = await generateToken(user, c)
-    if (useCompat) {
-      // M-5（**部分修复**）：兼容模式默认仍把完整 JWT 放进 URL —— 改动这一点
-      // 会直接打断现有前端的 `/@login?token=` 契约，按决策跳过。
-      //
-      // 需要收紧时设置 SSO_COMPAT_EXCHANGE_CODE=1：改为 60 秒、单次消费的
-      // 兑换码，由 GET /api/auth/sso_exchange?code=... 换回 token，令牌本身
-      // 不再进浏览器历史 / Referer / 反代访问日志。
-      if (!useCompatExchangeCode(c)) {
-        return c.redirect(
-          `${apiOrigin(c)}/@login?token=${encodeURIComponent(token)}`,
-          302,
-        )
-      }
-      const code = await issueSsoExchangeCode(c, { token })
-      return c.redirect(
-        `${apiOrigin(c)}/@login?code=${encodeURIComponent(code)}`,
-        302,
-      )
-    }
-    return c.html(postMessageHtml("token", token))
+    return useCompat ? redirectWithSsoCode(c, { token }) : popupResponse(c, { token })
   } catch (e: any) {
     return c.text(e.message || "SSO error", 500)
   }
@@ -833,96 +693,50 @@ function parseJwtPayload(token: string): any {
 // Referer 头、以及所有中间反代的访问日志。这里改为 60 秒、单次消费的兑换码，
 // 由 GET /api/auth/sso_exchange?code=... 换回令牌。
 
-const SSO_EXCHANGE_PREFIX = "sso_exchange:"
+const SSO_EXCHANGE_PREFIX = "openlist_sso_exchange_"
 const SSO_EXCHANGE_TTL_SEC = 60
-const SSO_EXCHANGE_TTL_MS = SSO_EXCHANGE_TTL_SEC * 1000
-const ssoExchangeCodes = new Map<string, { exp: number; payload: any }>()
+const SSO_EXCHANGE_COOKIE = "ol_sso_exchange"
+const SSO_EXCHANGE_PATH = "/api/auth/sso_exchange"
 
-/**
- * 兼容模式是否走一次性兑换码（M-5，默认关闭）。
- *
- * 关闭时保持既有契约 `/@login?token=<jwt>`（现有前端依赖它）；打开后改为
- * `/@login?code=<60 秒单次码>`，需前端改调 `GET /api/auth/sso_exchange`。
- */
-function useCompatExchangeCode(c: any): boolean {
-  const env = c?.env || {}
-  const raw =
-    env.SSO_COMPAT_EXCHANGE_CODE ??
-    (typeof process !== "undefined"
-      ? process.env?.SSO_COMPAT_EXCHANGE_CODE
-      : "")
-  return raw === "1" || raw === "true"
-}
-
-// F-034 后 ssoKv 不再需要：兑换码与 state 均走统一持久化后端。
-
-async function issueSsoExchangeCode(
-  c: any,
-  payload: { token: string; otp_required?: boolean },
-): Promise<string> {
+async function redirectWithSsoCode(c: any, payload: { token: string; otp_required?: boolean }) {
   const code = randomHex(24)
-  const now = Date.now()
-  if (ssoExchangeCodes.size > 1024) {
-    for (const [k, v] of ssoExchangeCodes) {
-      if (v.exp <= now) ssoExchangeCodes.delete(k)
-    }
-  }
-  ssoExchangeCodes.set(code, { exp: now + SSO_EXCHANGE_TTL_MS, payload })
-  // F-034：持久化走 readPersistedSecret/writePersistedSecret 同一后端解析
-  // （D1/MySQL/DO/KV/Blob 全支持）。旧实现直接调 getKvBinding().binding.put，
-  // 在 cfkv REST（mode:"api"）部署上 binding 是纯数据对象，写入被 typeof
-  // 守卫静默跳过，多实例兑换必然失败。持久化层无 TTL，过期判断放 payload.exp，
-  // 消费方负责失效判定与清理。
+  const exp = Date.now() + SSO_EXCHANGE_TTL_SEC * 1000
   try {
-    const { writePersistedSecret } = await import("../internal/model/db")
-    await writePersistedSecret(
-      c?.env,
-      SSO_EXCHANGE_PREFIX + code,
-      JSON.stringify({ ...payload, exp: now + SSO_EXCHANGE_TTL_MS }),
-    )
+    await saveSecurityRecord(c.env, SSO_EXCHANGE_PREFIX + code, JSON.stringify({ ...payload, exp }), exp)
   } catch {
-    // 持久化写失败时本实例的内存记录仍然有效
+    return c.text("SSO exchange unavailable", 503)
   }
-  return code
+  setCookie(c, SSO_EXCHANGE_COOKIE, code, {
+    httpOnly: true,
+    sameSite: "Strict",
+    secure: new URL(c.req.url).protocol === "https:",
+    path: SSO_EXCHANGE_PATH,
+    maxAge: SSO_EXCHANGE_TTL_SEC,
+  })
+  c.header("Cache-Control", "no-store")
+  return c.redirect(`/@login?code=${code}`, 302)
 }
 
-async function consumeSsoExchangeCode(
-  c: any,
-  code: string,
-): Promise<any | null> {
-  if (!code) return null
-  const mem = ssoExchangeCodes.get(code)
-  if (mem) {
-    ssoExchangeCodes.delete(code)
-    return mem.exp > Date.now() ? mem.payload : null
-  }
+async function consumeSsoExchangeCode(c: any, code: string) {
+  if (!/^[a-f0-9]{48}$/.test(code) || getCookie(c, SSO_EXCHANGE_COOKIE) !== code) return null
+
   try {
-    const { readPersistedSecret, writePersistedSecret } = await import(
-      "../internal/model/db"
-    )
-    const key = SSO_EXCHANGE_PREFIX + code
-    const raw = await readPersistedSecret(c?.env, key)
+    const raw = await takeSecurityRecord(c.env, SSO_EXCHANGE_PREFIX + code)
     if (!raw) return null
-    // 持久化层没有 delete API：写空串即表示「已消费/不存在」（与登录失败
-    // 计数的清理语义一致，见 auth.ts clearPersistedLoginFailure）。
-    await writePersistedSecret(c?.env, key, "")
-    const parsed = JSON.parse(raw)
-    const exp = Number(parsed?.exp)
-    if (!Number.isFinite(exp) || exp <= Date.now()) return null
-    return parsed
+    const { exp, token, otp_required } = JSON.parse(raw)
+    if (typeof token !== "string" || !Number.isFinite(exp) || exp <= Date.now()) return null
+    deleteCookie(c, SSO_EXCHANGE_COOKIE, { path: SSO_EXCHANGE_PATH })
+    return { token, otp_required }
   } catch {
     return null
   }
 }
 
-// GET /api/auth/sso_exchange?code=...  →  { token, otp_required? }
 ssoRouter.get("/sso_exchange", async (c) => {
+  c.header("Cache-Control", "no-store")
   const payload = await consumeSsoExchangeCode(c, c.req.query("code") || "")
   if (!payload) {
-    return c.json(
-      { code: 400, message: "invalid or expired code", data: null },
-      400,
-    )
+    return c.json({ code: 400, message: "invalid or expired code", data: null }, 400)
   }
   return c.json({ code: 200, message: "success", data: payload })
 })

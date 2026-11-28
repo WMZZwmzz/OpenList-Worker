@@ -35,7 +35,7 @@ const buildApp = () => {
 const jsonPost = (body: any) =>
   ({
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-setup-token": "test-setup-token" },
     body: JSON.stringify(body),
   }) as any
 
@@ -109,6 +109,7 @@ test("无效组合：init/setup 的 500 必须带上 code 与 reason（契约文
   const env: any = {
     DB_DRIVER: "blob",
     DB_FORMAT: "sql",
+    SETUP_TOKEN: "test-setup-token",
     JWT_SECRET: JWT,
     ESA_BLOB: fakeBlob(),
   }
@@ -180,6 +181,7 @@ test("驱动不可用：错误里必须给出「auto 会选谁」的可操作答
     DB_DRIVER: "kv",
     DB_FORMAT: "map",
     JWT_SECRET: JWT,
+    EO_KV_PROXY_SECRET: "kv-proxy-test-credential",
     ESA_BLOB: fakeBlob(),
   }
 
@@ -201,6 +203,7 @@ test("驱动不可用：截断展示的文案里也必须保留「改成什么�
     DB_DRIVER: "kv",
     DB_FORMAT: "map",
     JWT_SECRET: JWT,
+    EO_KV_PROXY_SECRET: "kv-proxy-test-credential",
     ESA_BLOB: fakeBlob(),
   }
 
@@ -241,6 +244,7 @@ test("503 拦截层：文案形状为「截断原因 + 单行建议」", async (
     DB_DRIVER: "kv",
     DB_FORMAT: "map",
     JWT_SECRET: JWT,
+    EO_KV_PROXY_SECRET: "kv-proxy-test-credential",
     ESA_BLOB: fakeBlob(),
   }
   const detail = await getStoreConfigErrorDetail(env, { silent: true })
@@ -258,6 +262,7 @@ test("显式配置的驱动不可用：绝不回退（即使 auto 能选到别�
     DB_DRIVER: "kv",
     DB_FORMAT: "map",
     JWT_SECRET: JWT,
+    EO_KV_PROXY_SECRET: "kv-proxy-test-credential",
     ESA_BLOB: fakeBlob(),
   }
 
@@ -324,6 +329,7 @@ test("CF 场景：DB_DRIVER=kv 但只绑了 D1 —— 不回退，但明确告�
     DB_DRIVER: "kv",
     DB_FORMAT: "map",
     JWT_SECRET: JWT,
+    EO_KV_PROXY_SECRET: "kv-proxy-test-credential",
     DB: fakeD1,
   }
 
@@ -355,6 +361,7 @@ test("init_status：存储配置错误时必须返回 storage_error，而不是�
   const env: any = {
     DB_DRIVER: "blob",
     DB_FORMAT: "sql",
+    SETUP_TOKEN: "test-setup-token",
     JWT_SECRET: JWT,
     ESA_BLOB: fakeBlob(),
   }

@@ -60,7 +60,7 @@ test("M-9: 根内指向根外的软链不能通过驱动读取，list 也不列�
   // get：直接命中越界软链必须抛错（而不是读出根外内容）
   await assert.rejects(
     () => driver.get("/leak/secret.txt", path.join(root, "leak", "secret.txt")),
-    /escapes storage root/,
+    /symbolic link below storage root/,
   )
 
   // put：不能借软链写到根外
@@ -71,7 +71,7 @@ test("M-9: 根内指向根外的软链不能通过驱动读取，list 也不列�
         path.join(root, "leak", "evil.txt"),
         Buffer.from("x"),
       ),
-    /escapes storage root/,
+    /symbolic link below storage root/,
   )
   assert.equal(
     fs.existsSync(path.join(outside, "evil.txt")),

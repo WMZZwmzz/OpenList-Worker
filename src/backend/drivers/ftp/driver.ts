@@ -16,6 +16,7 @@ export function normalizeFTPAddition(a: any): FTPAddition {
   norm.password = norm.password || ""
   norm.encoding = (norm.encoding || "utf-8").trim()
   norm.cwd_list = norm.cwd_list === true || norm.cwd_list === "true"
+  norm.explicit_tls = norm.explicit_tls === true || norm.explicit_tls === "true"
   norm.root_folder_path = (norm.root_folder_path || "/").trim()
   if (!norm.root_folder_path.startsWith("/")) {
     norm.root_folder_path = "/" + norm.root_folder_path

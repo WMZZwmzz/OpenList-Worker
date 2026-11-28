@@ -19,7 +19,9 @@ import {
   getNearestMeta,
   isHidden,
 } from "../pkg/meta"
-import { assertSafeUrl } from "../pkg/http"
+import { assertSafeUrl, fetchCheckedDownload, getTrustedHosts } from "../pkg/http"
+import { streamToBuffer } from "../pkg/stream"
+import type { FileItem } from "../internal/driver/base"
 import { safeErrorMessage } from "../pkg/errs"
 import { getDb, getSettings, resolvePath, saveDb } from "../internal/model/db"
 import { generateShareId } from "./share"
@@ -308,9 +310,21 @@ function hostAllowed(hostname: string, allowlist: string[]): boolean {
  * `/p/` 与 `/@s/`——本实例生成、再转存自己种子的取流路径在默认部署（未配置
  * SEED_SOURCE_ALLOWED_HOSTS）下 100% 被拦截。两处必须共用同一份判定。
  */
-function isSameOpenListUrl(url: URL, requestUrl: URL): boolean {
+function configuredSeedOrigin(c: any): URL | undefined {
+  const vars = typeof process !== "undefined" ? process.env : undefined
+  const configured = c.env?.OPENLIST_ORIGIN || c.env?.PUBLIC_ORIGIN ||
+    vars?.OPENLIST_ORIGIN || vars?.PUBLIC_ORIGIN
+  if (!configured) return
+  const url = new URL(configured)
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+    throw new Error("Invalid configured OpenList origin")
+  }
+  return new URL(url.origin)
+}
+
+function isSameOpenListUrl(url: URL, origin?: URL): boolean {
   return (
-    url.origin === requestUrl.origin &&
+    url.origin === origin?.origin &&
     (/^\/(api\/)?p\//.test(url.pathname) ||
       url.pathname.startsWith("/d/") ||
       url.pathname.startsWith("/sd/") ||
@@ -318,33 +332,19 @@ function isSameOpenListUrl(url: URL, requestUrl: URL): boolean {
   )
 }
 
+function authorizeSeedSource(c: any, url: URL) {
+  if (!isSameOpenListUrl(url, configuredSeedOrigin(c)) &&
+      !hostAllowed(url.hostname, allowedHosts(c))) {
+    throw new Error("Seed source host is not an approved OpenList endpoint or configured domain")
+  }
+}
+
 function validateSource(c: any, source: SeedSource): URL {
   if (!source.url) throw new Error("Seed source URL is required")
-  const requestUrl = new URL(c.req.url)
-  const url = new URL(source.url, requestUrl.origin)
-  assertSafeUrl(url.toString(), "Seed source")
-  if (url.username || url.password)
-    throw new Error("Seed source URL credentials are not allowed")
-  const type = source.type.toLowerCase()
-  const sameOpenList = isSameOpenListUrl(url, requestUrl)
-  // Align with the Go backend: shares live under /sd/ (legacy /@s/ is still
-  // accepted), direct sources under /d/.
-  const shareSource =
-    ["share", "openlist-share"].includes(type) &&
-    (url.pathname.startsWith("/sd/") || url.pathname.startsWith("/@s/"))
-  const directSource =
-    ["direct", "openlist-direct"].includes(type) &&
-    url.pathname.startsWith("/d/")
-  if (
-    !shareSource &&
-    !directSource &&
-    !sameOpenList &&
-    !hostAllowed(url.hostname, allowedHosts(c))
-  ) {
-    throw new Error(
-      "Seed source host is not an approved OpenList endpoint or configured domain",
-    )
-  }
+  const origin = configuredSeedOrigin(c)
+  const url = new URL(source.url, origin)
+  assertSafeUrl(url.toString(), "Seed source", getTrustedHosts(null, c.env))
+  authorizeSeedSource(c, url)
   if (source.expires_at) {
     const expires = Date.parse(source.expires_at)
     if (!Number.isFinite(expires) || expires <= Date.now())
@@ -353,51 +353,44 @@ function validateSource(c: any, source: SeedSource): URL {
   return url
 }
 
-async function fetchSafe(
+type SeedDownload = {
+  url: URL
+  headers?: HeadersInit
+  trustedHosts?: ReadonlySet<string>
+}
+
+async function storedSeedDownload(
   c: any,
-  url: URL,
-  init: RequestInit = {},
-  restrictToSeedSources = false,
-): Promise<Response> {
-  let current = url
-  const initialOrigin = url.origin
-  for (let redirect = 0; redirect <= 3; redirect++) {
-    assertSafeUrl(current.toString(), "Seed fetch")
-    if (restrictToSeedSources) {
-      const requestUrl = new URL(c.req.url)
-      // F-022：与 validateSource 共用同一份同源判定（含 /d/、/sd/）
-      const sameOpenList = isSameOpenListUrl(current, requestUrl)
-      if (!sameOpenList && !hostAllowed(current.hostname, allowedHosts(c))) {
-        throw new Error(
-          "Seed fetch redirect left the approved source allowlist",
-        )
-      }
+  path: string,
+  item: FileItem,
+  apiRawUrl: string,
+): Promise<SeedDownload> {
+  if (item.raw_url) {
+    const { storage } = await resolvePath(path, c.env)
+    return {
+      url: new URL(item.raw_url),
+      headers: item.raw_url_headers,
+      trustedHosts: getTrustedHosts(storage?.addition, c.env),
     }
-    // F-021：跨域重定向时剥离凭证类请求头。浏览器的 fetch 规范会跨源剥离
-    // Authorization/Cookie，这里的手写重定向循环默认不会；驱动私有头
-    //（WebDAV Basic 认证、网盘 Cookie）同样不该被带到第三方 CDN。
-    const headers = new Headers(init.headers)
-    if (current.origin !== initialOrigin) {
-      for (const name of ["authorization", "cookie", "proxy-authorization"]) {
-        headers.delete(name)
-      }
-    }
-    const response = await fetch(current, {
-      ...init,
-      headers,
-      redirect: "manual",
-    })
-    if (response.status < 300 || response.status >= 400) return response
-    const location = response.headers.get("Location")
-    if (!location)
-      throw new Error("Seed fetch redirect is missing a Location header")
-    // 3xx 响应体不读不取消会占住上游连接，交给 GC 之前一直滞留。
-    try {
-      await response.body?.cancel()
-    } catch {}
-    current = new URL(location, current)
   }
-  throw new Error("Seed fetch exceeded the redirect limit")
+  const origin = configuredSeedOrigin(c)
+  if (!origin) throw new Error("OPENLIST_ORIGIN is required for local seed downloads")
+  const url = new URL(apiRawUrl, origin)
+  if (!isSameOpenListUrl(url, origin)) throw new Error("Invalid local seed download URL")
+  const headers = new Headers()
+  const authorization = c.req.header("Authorization")
+  if (authorization) headers.set("Authorization", authorization)
+  return { url, headers, trustedHosts: getTrustedHosts(null, c.env) }
+}
+
+function fetchSafe(c: any, source: SeedDownload, range?: string): Promise<Response> {
+  const headers = new Headers(source.headers)
+  if (range) headers.set("range", range)
+  return fetchCheckedDownload(source.url.href, {
+    headers,
+    signal: AbortSignal.timeout(envNumber(c, "SEED_DOWNLOAD_TIMEOUT_MS", 120_000)),
+  }, "Seed fetch", source.trustedHosts ?? getTrustedHosts(null, c.env),
+    source.trustedHosts ? undefined : (url) => authorizeSeedSource(c, url))
 }
 
 async function readStoredSeed(
@@ -414,36 +407,13 @@ async function readStoredSeed(
   const max = envNumber(c, "SEED_MAX_METADATA_SIZE", DEFAULT_MAX_SEED_BYTES)
   if (item.is_dir || item.size < 0 || item.size > max)
     throw new Error(`Seed file exceeds the ${max} byte limit`)
-  // 驱动直链优先；否则回退到 getItem 给出的代理地址（前缀已按 canProxy() 选好，
-  // 路径已编码，不能在这里硬编码 /api/p，否则未开代理的存储会 403）。
-  const rawUrl = item.raw_url || new URL(apiRawUrl, c.req.url).toString()
-  const headers = item.raw_url_headers || {}
-  if (!item.raw_url && c.req.header("Authorization"))
-    headers.Authorization = c.req.header("Authorization")!
-  const response = await fetchSafe(c, new URL(rawUrl, c.req.url), { headers })
-  if (!response.ok)
+  const source = await storedSeedDownload(c, actualPath, item, apiRawUrl)
+  const response = await fetchSafe(c, source)
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => {})
     throw new Error(`Seed file download failed with HTTP ${response.status}`)
-  const declared = Number(response.headers.get("Content-Length") || item.size)
-  if (declared > max) throw new Error(`Seed file exceeds the ${max} byte limit`)
-  const reader = response.body?.getReader()
-  if (!reader) throw new Error("Seed file response has no body")
-  const chunks: Uint8Array[] = []
-  let total = 0
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (!value?.length) continue
-    total += value.length
-    if (total > max) throw new Error(`Seed file exceeds the ${max} byte limit`)
-    chunks.push(value)
   }
-  const result = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    result.set(chunk, offset)
-    offset += chunk.length
-  }
-  return result
+  return streamToBuffer(response.body, max)
 }
 
 async function parseBodySeed(c: any, user: any, body: any) {
@@ -484,8 +454,8 @@ interface SourceFile {
   relativePath: string
   size: number
   modified: string
-  rawUrl: string
-  headers: Record<string, string>
+  item: FileItem
+  apiRawUrl: string
   hashes: {
     md5?: string
     sha1?: string
@@ -521,19 +491,14 @@ async function collectSourceFiles(
       storageContext(c, user),
     )
     if (!item.is_dir) {
-      // 同 readStoredSeed：直链优先，否则用 getItem 的代理地址（前缀/编码已定）
-      const rawUrl = item.raw_url || new URL(apiRawUrl, c.req.url).toString()
-      const headers = { ...(item.raw_url_headers || {}) }
-      if (!item.raw_url && c.req.header("Authorization"))
-        headers.Authorization = c.req.header("Authorization")!
       result.push({
         matchPath: virtualPath,
         virtualPath: actualPath,
         relativePath: normalizeSeedPath(relativePath),
         size: item.size,
         modified: item.modified || "",
-        rawUrl,
-        headers,
+        item,
+        apiRawUrl,
         hashes: item.hashes ?? (item.hash ? { md5: item.hash } : {}),
       })
       return
@@ -794,6 +759,7 @@ async function generateSeed(
         id: shareId,
         new_id: shareId,
         creator: user.username || "user",
+        creator_id: user.id ?? null,
         creator_role: user.role ?? 1,
         accessed: 0,
         expires: null,
@@ -885,7 +851,7 @@ async function uploadStreamToDriver(
   user: any,
   file: SeedFile,
   targetPath: string,
-  source?: { source: SeedSource; url: URL },
+  source?: SeedDownload,
   rapidOnly = false,
 ): Promise<{ status: "saved" | "reused"; method: string }> {
   const actualTarget = writableActualPath(user, targetPath)
@@ -905,17 +871,14 @@ async function uploadStreamToDriver(
   const readRange = source
     ? async (start: number, length: number) => {
         if (length <= 0) return new Uint8Array()
-        const response = await fetchSafe(
-          c,
-          source.url,
-          { headers: { Range: `bytes=${start}-${start + length - 1}` } },
-          true,
-        )
-        if (!response.ok || !response.body)
+        const response = await fetchSafe(c, source, `bytes=${start}-${start + length - 1}`)
+        if (!response.ok || !response.body) {
+          await response.body?.cancel().catch(() => {})
           throw new Error(
             `Source range read failed with HTTP ${response.status}`,
           )
-        const buffer = new Uint8Array(await response.arrayBuffer())
+        }
+        const buffer = await streamToBuffer(response.body, length)
         if (buffer.byteLength !== length)
           throw new Error("Source range read returned an unexpected size")
         return buffer
@@ -987,10 +950,10 @@ async function uploadStreamToDriver(
         throw new Error(
           "capability unavailable: no rapid-upload match and no approved source URL",
         )
-      const response = await fetchSafe(c, source.url, {}, true)
+      const response = await fetchSafe(c, source)
+      activeBody = response.body ?? undefined
       if (!response.ok || !response.body)
         throw new Error(`Source download failed with HTTP ${response.status}`)
-      activeBody = response.body
 
       if (
         uploadSession?.session &&
@@ -1063,7 +1026,7 @@ async function uploadStreamToDriver(
         DEFAULT_BUFFERED_TRANSFER_MAX,
       )
       if (file.size <= bufferedMax) {
-        const bytes = new Uint8Array(await response.arrayBuffer())
+        const bytes = await streamToBuffer(response.body, file.size)
         activeBody = undefined
         if (bytes.byteLength !== file.size)
           throw new Error("Source size does not match seed metadata")
@@ -1774,21 +1737,13 @@ async function transferBody(
             actualTransit,
             storageContext(c, user),
           )
-          const url = new URL(item.raw_url || rawUrl, c.req.url)
+          const source = await storedSeedDownload(c, actualTransit, item, rawUrl)
           const transferred = await uploadStreamToDriver(
             c,
             user,
             seedFile,
             finalTarget,
-            {
-              source: {
-                type: "openlist-direct",
-                url: url.toString(),
-                expires_at: "",
-                share_id: "",
-              },
-              url,
-            },
+            source,
             false,
           )
           relayedCount++
@@ -1980,13 +1935,14 @@ const updateSeedHandler = async (c: any) => {
             `Recalculate path must resolve to exactly one file: ${sourcePath}`,
           )
         const sf = sourceFiles[0]
-        const response = await fetchSafe(c, new URL(sf.rawUrl, c.req.url), {
-          headers: sf.headers,
-        })
-        if (!response.ok || !response.body)
+        const source = await storedSeedDownload(c, sf.virtualPath, sf.item, sf.apiRawUrl)
+        const response = await fetchSafe(c, source)
+        if (!response.ok || !response.body) {
+          await response.body?.cancel().catch(() => {})
           throw new Error(
             `Recalculate download failed with HTTP ${response.status}`,
           )
+        }
         const result = await hashReadableStream(
           response.body,
           pieceSize,

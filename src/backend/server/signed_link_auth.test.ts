@@ -36,6 +36,15 @@ const dbWith = (
       base_path: "/",
       disabled: false,
     },
+    {
+      id: 2,
+      username: "guest",
+      password: "",
+      role: 1,
+      permission: 0,
+      base_path: "/",
+      disabled: false,
+    },
   ],
   storages: [],
   shares: [],
@@ -52,7 +61,7 @@ const appOf = () => {
 // needSign 判定（对齐 Go middlewares.needSign）
 // ---------------------------------------------------------------------------
 
-test("needSign: false by default (sign_all off, no meta) — endpoint is public", async () => {
+test("needSign: false when guests are enabled and the path is public", async () => {
   const env: any = {}
   await saveDb(dbWith(), env)
   assert.equal(await needDownloadSign({ env }, "/README.md"), false)

@@ -2,6 +2,8 @@
 // Dynamic import for Node runtime; safe for edge packaging.
 
 import { FTPAddition, FTPFileEntry } from "./types"
+import type { Socket } from "node:net"
+import type { ConnectionOptions, TLSSocket } from "node:tls"
 import {
   encodeFtpString,
   decodeFtpBuffer,
@@ -11,6 +13,11 @@ import {
 
 let netModule: any = null
 let streamModule: any = null
+
+function getTls(): Promise<typeof import("node:tls")> {
+  const moduleName = "node:tls"
+  return import(/* @vite-ignore */ moduleName)
+}
 
 async function getNet(): Promise<any> {
   if (typeof process === "undefined" || process.release?.name !== "node") {
@@ -262,6 +269,7 @@ export interface FTPClientOptions {
 const DEFAULT_CONNECT_TIMEOUT_MS = 15000
 const DEFAULT_COMMAND_TIMEOUT_MS = 30000
 const DEFAULT_DATA_IDLE_TIMEOUT_MS = 60000
+const MAX_LIST_BYTES = 8 * 1024 * 1024
 
 interface PendingCallback {
   resolve: (res: FTPResponse) => void
@@ -273,7 +281,7 @@ interface PendingCallback {
 
 interface DataConnection {
   socket: any
-  /** TCP 建连成功时 resolve，连接失败时 reject */
+  /** 数据连接可发送应用数据，包括 FTPS 握手。 */
   ready: Promise<void>
   /** socket 的首个 error；迟到订阅同样安全（用于转发给消费者） */
   error: Promise<any>
@@ -318,6 +326,7 @@ export class FTPClient {
   private host: string
   private port: number
   private encoding: string
+  private explicitTls: boolean
   /** 控制通道的未成行字节（F-267：按字节累积，行边界再解码） */
   private controlBuffer: Buffer = Buffer.alloc(0)
   private pendingCallbacks: PendingCallback[] = []
@@ -333,6 +342,7 @@ export class FTPClient {
     this.host = host
     this.port = port
     this.encoding = normalizeEncoding(addition.encoding)
+    this.explicitTls = addition.explicit_tls === true || addition.explicit_tls === "true"
     this.options = {
       connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
       commandTimeoutMs: options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
@@ -405,7 +415,6 @@ export class FTPClient {
     const net = await getNet()
 
     await new Promise<void>((resolve, reject) => {
-      let isGreeting = true
       const socket = net.createConnection({ host: this.host, port: this.port })
 
       this.controlSocket = socket
@@ -416,39 +425,24 @@ export class FTPClient {
       // 空闲超时」兜底，传输期间不会再误杀控制连接。
       socket.setTimeout(0)
 
-      socket.on("data", (chunk: Buffer) => {
-        this.handleData(chunk)
-      })
-
-      socket.on("error", (err: any) => {
-        if (isGreeting) reject(err)
-        // 只有仍是当前控制连接时才清理全局状态：旧 socket 的 error/close
-        // 不得把重连后的新连接一起销毁。
-        if (this.controlSocket === socket) this.close()
-      })
-
-      socket.on("close", () => {
-        if (this.controlSocket === socket) this.close()
-      })
+      this.watchControlSocket(socket)
 
       // Handle greeting
       const entry: PendingCallback = {
         resolve: (res) => {
           if (entry.timer) clearTimeout(entry.timer)
-          isGreeting = false
           if (res.code !== 220) {
             this.close()
             reject(new Error(`[FTP] Unexpected banner: ${res.raw}`))
             return
           }
-          this.login().then(resolve, (loginErr) => {
+          this.establishSession().then(resolve, (loginErr) => {
             this.close()
             reject(loginErr)
           })
         },
         reject: (err) => {
           if (entry.timer) clearTimeout(entry.timer)
-          isGreeting = false
           this.close()
           reject(err)
         },
@@ -462,6 +456,52 @@ export class FTPClient {
     })
   }
 
+  private onControlData = (chunk: Buffer) => this.handleData(chunk)
+
+  private watchControlSocket(socket: Socket): void {
+    socket.on("data", this.onControlData)
+    socket.on("error", () => {
+      if (this.controlSocket === socket) this.close()
+    })
+    socket.on("close", () => {
+      if (this.controlSocket === socket) this.close()
+    })
+  }
+
+  private async tlsOptions(): Promise<ConnectionOptions> {
+    const tls = await getTls()
+    const net = await getNet()
+    return {
+      servername: net.isIP(this.host) ? undefined : this.host,
+      ca: this.addition.tls_ca?.trim() || undefined,
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+      checkServerIdentity: (_, cert) => tls.checkServerIdentity(this.host, cert),
+    }
+  }
+
+  private async establishSession(): Promise<void> {
+    if (this.explicitTls) {
+      const tls = await getTls()
+      const options = await this.tlsOptions()
+      const response = await this.sendCommand("AUTH TLS")
+      if (response.code !== 234) throw new Error("[FTPS] AUTH TLS was refused")
+      const socket: Socket = this.controlSocket
+      socket.removeListener("data", this.onControlData)
+      if (this.controlBuffer.length !== 0) throw new Error("[FTPS] Unexpected plaintext after AUTH TLS")
+      const secure = tls.connect({ ...options, socket })
+      this.controlSocket = secure
+      this.watchControlSocket(secure)
+      const handshake = new Promise<void>((resolve, reject) => {
+        secure.once("secureConnect", resolve)
+        secure.once("error", reject)
+        secure.once("close", () => reject(new Error("[FTPS] Control connection closed during handshake")))
+      })
+      await withTimeout(handshake, this.options.connectTimeoutMs, "[FTPS] Control handshake timed out")
+    }
+    await this.login()
+  }
+
   private async login(): Promise<void> {
     const userRes = await this.sendCommand(`USER ${this.addition.username}`)
     if (userRes.code === 331) {
@@ -469,10 +509,17 @@ export class FTPClient {
         `PASS ${this.addition.password || ""}`,
       )
       if (passRes.code !== 230) {
-        throw new Error(`[FTP] Login failed: ${passRes.message}`)
+        throw new Error(`[FTP] Login failed (status ${passRes.code})`)
       }
     } else if (userRes.code !== 230) {
-      throw new Error(`[FTP] Login failed: ${userRes.message}`)
+      throw new Error(`[FTP] Login failed (status ${userRes.code})`)
+    }
+
+    if (this.explicitTls) {
+      if ((await this.sendCommand("PBSZ 0")).code !== 200 ||
+          (await this.sendCommand("PROT P")).code !== 200) {
+        throw new Error("[FTPS] Server refused private data connections")
+      }
     }
 
     // Set binary mode
@@ -570,6 +617,7 @@ export class FTPClient {
       throw new Error("[FTP] Illegal control character in command")
     }
     if (!this.controlSocket || this.controlSocket.destroyed) {
+      if (this.connectPromise) throw new Error("[FTP] Control connection closed")
       // 调用方通常已持锁，这里只补齐连接，不重复加锁
       await this.ensureConnected()
     }
@@ -594,7 +642,7 @@ export class FTPClient {
       this.armTimer(
         entry,
         options.timeoutMs ?? this.options.commandTimeoutMs,
-        `[FTP] Command timed out: ${cmd}`,
+        `[FTP] Command timed out: ${cmd.split(" ", 1)[0]}`,
       )
 
       const buf = Buffer.concat([
@@ -625,14 +673,22 @@ export class FTPClient {
       throw new Error(`[FTP] Invalid PASV response: ${pasvRes.message}`)
     }
 
-    const host = `${match[1]}.${match[2]}.${match[3]}.${match[4]}`
-    const port = parseInt(match[5], 10) * 256 + parseInt(match[6], 10)
+    const high = Number(match[5])
+    const low = Number(match[6])
+    const port = high * 256 + low
+    const targetHost = this.controlSocket?.remoteAddress
+    if (!targetHost || high > 255 || low > 255 || port === 0) {
+      throw new Error("[FTP] Invalid passive data endpoint")
+    }
 
-    // In NAT/docker setups, if host in PASV response is 0.0.0.0 or private, fallback to control host
-    const targetHost =
-      host === "0.0.0.0" || host === "127.0.0.1" ? this.host : host
-
-    const dataSocket = net.createConnection({ host: targetHost, port })
+    const endpoint = { host: targetHost, port }
+    const dataSocket: Socket | TLSSocket = this.explicitTls
+      ? (await getTls()).connect({
+          ...await this.tlsOptions(),
+          ...endpoint,
+          session: (this.controlSocket as TLSSocket).getSession(),
+        })
+      : net.createConnection(endpoint)
 
     // F-260：error 监听器必须在「建连结果返回之前」同步挂上。原实现要等
     // STOR/RETR 一个完整往返之后才挂监听器，PASV 数据连接在此期间失败
@@ -643,30 +699,34 @@ export class FTPClient {
     const error = new Promise<any>((resolve) => {
       resolveError = resolve
     })
-    let resolveReady!: () => void
-    let rejectReady!: (err: any) => void
-    const ready = new Promise<void>((resolve, reject) => {
-      resolveReady = resolve
-      rejectReady = reject
+    const connected = new Promise<void>((resolve, reject) => {
+      dataSocket.once("connect", resolve)
+      dataSocket.once("error", reject)
+      dataSocket.once("close", () => reject(new Error("[FTP] Data connection closed before TCP connect")))
     })
+    const ready = this.explicitTls ? new Promise<void>((resolve, reject) => {
+      dataSocket.once("secureConnect", resolve)
+      dataSocket.once("error", reject)
+      dataSocket.once("close", () => reject(new Error("[FTPS] Data connection closed during handshake")))
+    }) : connected
 
-    dataSocket.on("error", (err: any) => {
+    const handleError = (err: Error) => {
       if (!firstError) {
         firstError = err
         resolveError(err)
       }
-      rejectReady(err)
-    })
-    dataSocket.once("connect", () => resolveReady())
+    }
+    dataSocket.on("error", handleError)
+    // TLS peers may wait for the LIST/RETR/STOR command after TCP connect.
+    // A failed handshake must cancel even a transfer whose reader is already attached.
+    ready.catch(handleError)
     // 数据连接空闲上限：传输彻底卡死时也能释放命令锁，而不是永久挂住缓存客户端
     dataSocket.setTimeout(this.options.dataIdleTimeoutMs, () => {
       dataSocket.destroy(new Error("[FTP] Data connection idle timeout"))
     })
     // 调用方在若干 await 之后才会 await ready，先标记为已处理避免误报 unhandledRejection
-    ready.catch(() => {})
-
     try {
-      await ready
+      await withTimeout(connected, this.options.connectTimeoutMs, "[FTP] Data TCP connection timeout")
     } catch (err) {
       dataSocket.destroy()
       throw asError(err, "[FTP] Data connection failed")
@@ -682,8 +742,18 @@ export class FTPClient {
   private collectData(conn: DataConnection): Promise<Buffer> {
     const chunks: Buffer[] = []
     const socket = conn.socket
+    let size = 0
     const result = new Promise<Buffer>((resolve, reject) => {
-      socket.on("data", (chunk: Buffer) => chunks.push(chunk))
+      socket.on("data", (chunk: Buffer) => {
+        size += chunk.length
+        if (size > MAX_LIST_BYTES) {
+          const error = new Error("[FTP] LIST response exceeds byte limit")
+          reject(error)
+          socket.destroy(error)
+          return
+        }
+        chunks.push(chunk)
+      })
       socket.on("close", () => resolve(Buffer.concat(chunks)))
       conn.error.then(reject)
     })
@@ -723,10 +793,16 @@ export class FTPClient {
       // 传输命令不设命令级超时：控制连接在 1xx 之后本就静默，卡死由数据
       // 连接的空闲超时兜底（见 openDataConnection）。
       const commandPromise = this.sendCommand(listCmd, { timeoutMs: 0 })
-      commandPromise.catch(() => {})
+      void commandPromise.then((result) => {
+        if (result.code >= 400) conn.socket.destroy()
+      }, () => conn.socket.destroy())
       // 先收完数据，再给「等待 226」加一个有界超时：数据连接已关闭却迟迟不来
       // 完成码时，绝不无限期占住命令锁（F-262）。
-      rawBuffer = await dataPromise
+      ;[, rawBuffer] = await withTimeout(
+        Promise.all([conn.ready, dataPromise]),
+        this.options.dataIdleTimeoutMs,
+        "[FTP] LIST data timeout",
+      )
       completeRes = await withTimeout(
         commandPromise,
         this.options.commandTimeoutMs,
@@ -934,6 +1010,7 @@ export class FTPClient {
           throw new Error(`[FTP] Unexpected STOR response: ${first.raw}`)
         }
 
+        await conn.ready
         await new Promise<void>((resolve, reject) => {
           conn.error.then(reject)
           conn.socket.end(content, () => resolve())
@@ -1015,6 +1092,7 @@ export class FTPClient {
         if (finishing || finished) return
         finishing = true
         try {
+          await conn.ready
           const res = await withTimeout(
             completion,
             this.options.commandTimeoutMs,
@@ -1062,7 +1140,12 @@ export class FTPClient {
           abortedForRange = true
           dataSocket.destroy()
         } else {
-          passThrough.write(chunk)
+          if (!passThrough.write(chunk)) {
+            dataSocket.pause()
+            passThrough.once("drain", () => {
+              if (!dataSocket.destroyed) dataSocket.resume()
+            })
+          }
           bytesSent += chunk.length
         }
       })

@@ -7,7 +7,8 @@ import { Hono } from "hono"
 import { sign } from "hono/jwt"
 import { fsRouter } from "./fs"
 import { rawRouter } from "./raw"
-import { saveDb } from "../internal/model/db"
+import { getDb, saveDb } from "../internal/model/db"
+import { WebdavDriver } from "../drivers/webdav/driver"
 
 /**
  * meta.write_users / read_users 的入口级回归。
@@ -24,6 +25,8 @@ const SHARE_PERMISSION = 1 << 14
 const WRITE_PERMISSION = 1 << 3
 const MOVE_PERMISSION = 1 << 5
 const COPY_PERMISSION = 1 << 6
+const RENAME_PERMISSION = 1 << 4
+const REMOVE_PERMISSION = 1 << 7
 
 function makeRoot(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "openlist-meta-"))
@@ -166,6 +169,95 @@ test("SEC-009: 分片/直传/驱动 other 入口都受 meta.write_users 约束",
     token,
   )
   assert.notEqual(allowed.status, 403, await allowed.text())
+})
+
+test("directory results include only authorized children, with a usable signature", async (t) => {
+  const root = makeRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(root, "u1", "password.txt"), "PASSWORD")
+  fs.writeFileSync(path.join(root, "u1", "restricted.txt"), "RESTRICTED")
+  const token = await seed(root, [
+    { ...metaBase, path: "/local/u1/password.txt", password: "test-password" },
+    { ...metaBase, id: 2, path: "/local/u1/restricted.txt", read_users: [999] },
+  ])
+  const a = newApp()
+  const res = await post(a, "/api/fs/list", { path: "/" }, token)
+  assert.equal(res.status, 200)
+  const { content } = (await res.json()).data
+  assert.ok(!content.some((item: any) => ["password.txt", "restricted.txt"].includes(item.name)))
+  const ownFile = content.find((item: any) => item.name === "mine.txt")
+  assert.ok(ownFile?.sign)
+  const download = await a.request(`/api/d/local/u1/mine.txt?sign=${ownFile.sign}`)
+  assert.equal(download.status, 200)
+  assert.equal(await download.text(), "MINE")
+  const withPassword = await post(a, "/api/fs/list", { path: "/", password: "test-password" }, token)
+  const unlocked = (await withPassword.json()).data.content
+  assert.ok(unlocked.find((item: any) => item.name === "password.txt")?.sign)
+})
+
+test("directory mutations authorize descendants and rename destinations before writing", async (t) => {
+  const root = makeRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, "u1", "destination"))
+  const token = await seed(root, [
+    { ...metaBase, path: "/local/u1/restricted/x.txt", read_users: [999], write_users: [999] },
+    { ...metaBase, id: 2, path: "/local/u1/locked.txt", write_users: [999] },
+  ], [], [], MOVE_PERMISSION | COPY_PERMISSION | RENAME_PERMISSION | REMOVE_PERMISSION)
+  const a = newApp()
+  for (const method of ["move", "copy", "remove"]) {
+    const res = await post(a, `/api/fs/${method}`, {
+      dir: "/", src_dir: "/", dst_dir: "/destination", names: ["restricted"],
+    }, token)
+    assert.equal(res.status, 403, method)
+  }
+  const rename = await post(a, "/api/fs/rename", { path: "/mine.txt", name: "locked.txt" }, token)
+  assert.equal(rename.status, 403)
+  assert.equal(fs.readFileSync(path.join(root, "u1", "restricted", "x.txt"), "utf8"), "RESTRICTED")
+  assert.deepEqual(fs.readdirSync(path.join(root, "u1", "destination")), [])
+})
+
+test("direct upload authorizes the final object and its parent on both routes", async (t) => {
+  const root = makeRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const token = await seed(root, [
+    { ...metaBase, path: "/local/u1/locked.bin", write_users: [999], write_users_sub: false },
+  ])
+  const a = newApp()
+  for (const [route, body] of [
+    ["get_direct_upload_info", { path: "/", file_name: "locked.bin" }],
+    ["other", { path: "/locked.bin", method: "direct_upload" }],
+    ["other", { path: "/", method: "direct_upload", file_name: "locked.bin" }],
+  ] as const) {
+    const res = await post(a, `/api/fs/${route}`, body, token)
+    assert.equal(res.status, 403)
+  }
+})
+
+test("search serializes public file metadata only", async (t) => {
+  const root = makeRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const token = await seed(root, [])
+  const db = await getDb()
+  await saveDb({ ...db, storages: [{ ...db.storages[0], driver: "WebDav", addition: "{}" }] })
+  t.mock.method(WebdavDriver.prototype, "init", async () => {})
+  t.mock.method(WebdavDriver.prototype, "list", async () => [{
+    name: "result.txt",
+    size: 10,
+    is_dir: false,
+    modified: "2026-01-01T00:00:00Z",
+    type: 4,
+    sign: "",
+    raw_url: "https://storage.example/result.txt",
+    raw_url_headers: { Authorization: "Basic test-fixture" },
+  }])
+  const res = await post(newApp(), "/api/fs/search", { parent: "/", keywords: "result" }, token)
+  assert.equal(res.status, 200)
+  const { content, total } = (await res.json()).data
+  assert.equal(total, 1)
+  assert.deepEqual(content[0], {
+    parent: "/local/u1", name: "result.txt", size: 10, is_dir: false,
+    modified: "2026-01-01T00:00:00Z", type: 4,
+  })
 })
 
 test("SEC-041: /seed 读取受 meta.read_users 约束", async () => {

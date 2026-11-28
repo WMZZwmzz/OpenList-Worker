@@ -192,6 +192,7 @@ shareRouter.post("/create", async (c) => {
   // 自定义 id 会同时通过检查（F-043）。
   return await withShareCreateLock(async () => {
     const latestDb = await getDb(c.env)
+    const creator = (latestDb.users || []).find((entry: any) => entry.username === newShare.creator)
     if ((latestDb.shares || []).some((s: any) => s.id === shareId)) {
       return c.json(
         {
@@ -203,7 +204,7 @@ shareRouter.post("/create", async (c) => {
       )
     }
     if (!latestDb.shares) latestDb.shares = []
-    latestDb.shares.push(newShare)
+    latestDb.shares.push({ ...newShare, creator_id: creator?.id ?? null })
     await saveDb(latestDb, c.env)
     return c.json({ code: 200, message: "success", data: newShare })
   })

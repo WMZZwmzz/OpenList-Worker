@@ -47,7 +47,14 @@
 > - 阿里云 ESA 请在控制台边缘计算和 AI → 函数和 Pages导入本仓库
 > - 部署时请填写 `JWT_SECRET`（≥16 随机串，用于 JWT 签名与加密）
 > - 数据存储默认自动选择平台自带的持久化后端，其余变量见 [配置变量](https://doc.oplist.org/ecosystem/official_worker/guide_env)
-> - 部署完成后首次访问站点，通过**安装向导**完成初始化并设置账号密码
+> - 首次部署时设置 `ADMIN_PASS`，站点会自动创建 `admin`。如需自定义初始用户名或站点名，请设置随机的 `SETUP_TOKEN`，通过 HTTPS 向 `POST /api/public/init/setup` 发送 `X-Setup-Token` 请求头及包含 `username`、`password`、`site_title` 的 JSON。初始化完成后可移除该令牌。
+> - D1、Durable Objects 和 MySQL 支持跨实例初始化认领及一次性认证记录的原子消费。Cloudflare Workers 使用 KV 作为主库时，可额外绑定名为 `SECURITY_DB` 的专用 D1 数据库。KV 或 Blob 单独使用时，这些操作只有单实例串行保证。若初始化进程在写入期间中断并留下认领，先确认没有实例仍在初始化，再检查主库和认领所在数据库中的 `openlist_setup_claim_v1`。对使用 `SECURITY_DB` 的 KV 或 Blob，成功认领会保留，以覆盖主库数据的传播窗口。重新初始化空主库前需同步重置该认领。
+> - 需要由服务器读取本站下载地址的种子操作使用 `OPENLIST_ORIGIN` 指定固定站点来源。可从 `SEED_SOURCE_ALLOWED_HOSTS` 明确授权其他种子来源域名。
+> - Node 自托管的 FTP 挂载可启用 `explicit_tls` 接入支持显式 FTPS 的上游。控制连接和数据连接都验证证书并使用 TLS。上游使用私有 CA 时，在 `tls_ca` 中填入 PEM CA 证书。已有挂载保持原传输模式，需主动启用。
+> - 前端 CDN 的 `ASSET_URLS` 使用 HTTPS。启用 `ASSETS_ALLOW_CDN_HTML` 时，还需将可信发布产物中 `index.html` 的 SHA-256 填入 `ASSETS_CDN_HTML_SHA256`。
+> - 使用 EdgeOne KV HTTP 代理时，须在 Node 云函数和 Edge Function 上配置相同的独立 `EO_KV_PROXY_SECRET`，并在 Node 云函数上配置 `EO_KV_URLS`。
+> - SFTP 挂载须填写经独立核对的 `host_key`。启用 TOTP 的账号使用 WebDAV 时须提供登录完成后的 Bearer 令牌，Emby 和 Subsonic 可使用媒体应用密钥。
+> - SSO 兼容模式的前端需通过 `/api/auth/sso_exchange?code=…` 在同一浏览器兑换登录令牌。读取启用了 `withSign` 的 STRM 文件时，需提供可访问实际目标的身份。
 
 
 ## 功能简介

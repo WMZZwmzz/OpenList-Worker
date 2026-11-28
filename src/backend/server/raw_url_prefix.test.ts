@@ -32,7 +32,17 @@ const storageRow = (driver: string, extra: Record<string, any> = {}) => ({
 
 const dbWith = (storages: any[], settings: any[] = []) => ({
   settings,
-  users: [],
+  users: [
+    {
+      id: 2,
+      username: "guest",
+      password: "",
+      role: 1,
+      permission: 0,
+      base_path: "/",
+      disabled: false,
+    },
+  ],
   storages,
   shares: [],
   metas: [],

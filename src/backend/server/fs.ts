@@ -10,6 +10,7 @@ import {
   copyItems,
   putItem,
   getDriver,
+  StoragePermissionError,
 } from "../internal/op/storage"
 import { resolveShare, shareClientKey } from "../internal/op/share"
 import { resolvePath } from "../internal/model/db"
@@ -35,11 +36,12 @@ import {
   canWriteContentBypassUserPerms,
   isHidden,
   isSafeHidePattern,
+  filterReadableChildren,
   canWrite as canWriteMeta,
 } from "../pkg/meta"
 import type { Meta } from "../pkg/meta"
 import {
-  getSignPolicy,
+  DEFAULT_DOWNLOAD_LINK_TTL,
   signDownloadPath,
   isEncryptPath,
   getSignExpiresIn,
@@ -63,6 +65,7 @@ import {
 import { assertSafeUrl, getTrustedHosts } from "../pkg/http"
 import { seedRouter, torrentLegacyRouter } from "./seed"
 import { r2CanSignDirectUpload } from "../drivers/r2/driver"
+import { rawUrlNeedsPrivateHeaders } from "./proxy_request"
 
 /** A-28：正在执行 complete 的会话 id，防并发重复收尾。 */
 const multipartCompletingInFlight = new Set<string>()
@@ -110,13 +113,7 @@ async function denyShareByMeta(
 ): Promise<boolean> {
   if (isAdmin(user)) return false
   for (const shared of sharedPaths) {
-    let meta: Meta | null = null
-    try {
-      meta = await getNearestMeta(shared, c.env)
-    } catch {
-      meta = null
-    }
-    if (!meta) continue
+    const meta = await getNearestMeta(shared, c.env)
     if (!canAccess(user, meta, shared, password || "")) return true
   }
   return false
@@ -137,7 +134,7 @@ fsRouter.route("/torrent", torrentLegacyRouter)
  * （见 `scheduleStoragePersistence`），业务语义不变。
  */
 let warnedMissingExecutionCtx = false
-const getStorageRequestContext = (c: any, explicitUser?: any) => {
+const getStorageRequestContext = (c: any, explicitUser?: any, metaPassword?: string) => {
   const env = c?.env
   let waitUntil: ((promise: Promise<unknown>) => void) | undefined
   try {
@@ -168,13 +165,14 @@ const getStorageRequestContext = (c: any, explicitUser?: any) => {
       user = null
     }
   }
-  if (!env && !waitUntil) return undefined
+  if (!env && !waitUntil && !user) return undefined
   // F-405：客户端 IP 进 op 层，CDN 防盗链签名驱动（如 bunny_storage）按请求 IP
   // 计算 token；unknown（IP 不可信）时 op 层会退回无 IP 签名。
   return {
     ...(waitUntil ? { waitUntil } : {}),
     env,
     user,
+    metaPassword,
     clientIp: clientIpFromContext(c),
   }
 }
@@ -375,7 +373,7 @@ fsRouter.post("/dirs", async (c) => {
         await denyShareByMeta(
           c,
           user,
-          shareRes.share.files || [],
+          [...(shareRes.share.files || []), ...(shareRes.realPath ? [shareRes.realPath] : [])],
           body.password || "",
         )
       ) {
@@ -407,7 +405,8 @@ fsRouter.post("/dirs", async (c) => {
         return c.json({ code: 200, message: "success", data: dirs })
       }
       const { content } = await listItems(shareRes.realPath!, requestContext)
-      const dirs = content
+      const visible = await filterReadableChildren(content, shareRes.realPath!, user, body.password || "", c.env)
+      const dirs = visible
         .filter((item: any) => item.is_dir)
         .map((item: any) => ({
           name: item.name,
@@ -431,7 +430,8 @@ fsRouter.post("/dirs", async (c) => {
       )
     }
     const { content } = await listItems(reqPath, requestContext)
-    const dirs = content
+    const visible = await filterReadableChildren(content, reqPath, user, body.password || "", c.env)
+    const dirs = visible
       .filter((item: any) => item.is_dir)
       .map((item: any) => ({
         name: item.name,
@@ -492,7 +492,7 @@ fsRouter.post("/list", async (c) => {
         await denyShareByMeta(
           c,
           user,
-          shareRes.share.files || [],
+          [...(shareRes.share.files || []), ...(shareRes.realPath ? [shareRes.realPath] : [])],
           body.password || "",
         )
       ) {
@@ -570,13 +570,14 @@ fsRouter.post("/list", async (c) => {
         shareRes.realPath!,
         requestContext,
       )
-      const normalized = content.map((item: any) => ({
+      const visible = await filterReadableChildren(content, shareRes.realPath!, user, body.password || "", c.env)
+      const normalized = visible.map((item) => ({
         name: item.name,
         size: item.size,
         is_dir: item.is_dir,
         created: item.created || item.modified || new Date().toISOString(),
         modified: item.modified || new Date().toISOString(),
-        sign: item.sign || "",
+        sign: "",
         thumb: item.thumb || "",
         type: item.type ?? 0,
       }))
@@ -621,28 +622,20 @@ fsRouter.post("/list", async (c) => {
     // write：用户写权限 + meta.write_users 白名单（对齐 Go common.CanWrite）
     const writable = canWrite(user) && canWriteMeta(user, meta, reqPath)
     const writeContentBypass = canWriteContentBypassUserPerms(meta, reqPath)
-    // 下载签名（对齐 Go server/common.Sign + handles.isEncrypt）：
-    //   目录不签名；sign_all（或 TS 扩展的 link_expiration）开启、
-    //   或该目录被设了密码的 meta 覆盖时，为文件项签发 HMAC 签名。
-    // 必须与 raw.ts 的 needDownloadSign 保持对称，否则直链会验签失败。
-    // 注意：不能回退 item.sign —— sign 由本层统一签发，驱动不参与
-    //（历史上 webdav/autoindex 驱动曾把远程路径/URL 塞进该字段）。
-    const signPolicy = await getSignPolicy(c)
-    // 与 raw.ts 的 needDownloadSign 保持对称：除 sign_all / 密码 meta 外，
-    // **只由 read_users 名单控制**的目录同样必须签发签名 —— 否则合法用户拿不到
-    // sign，直链反而 401（签发侧只判密码，验证侧判名单，两边不对称）。
-    const signNeeded = await needDownloadSign(c, reqPath)
-    const signExpiresIn = signNeeded
-      ? signPolicy.expiresIn || (await getSignExpiresIn(c))
-      : 0
+    const signExpiresIn = await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL)
     // Normalize each item to the full Obj shape expected by the frontend
     const normalized = await Promise.all(
       content
         .filter((item: any) => !isHidden(meta, reqPath, item.name))
         .map(async (item: any) => {
           const fullPath = `${reqPath}/${item.name}`.replace(/\/{2,}/g, "/")
+          if (!isWithinUserRoot(user, fullPath)) return null
+          const itemMeta = await getNearestMeta(fullPath, c.env)
+          if (!canAccess(user, itemMeta, fullPath, body.password || "")) {
+            return null
+          }
           const sign =
-            !item.is_dir && signNeeded
+            !item.is_dir && (await needDownloadSign(c, fullPath))
               ? await signDownloadPath(c, fullPath, signExpiresIn)
               : ""
           // hashinfo / hash_info：从驱动透传哈希信息（Go ObjResp 字段）
@@ -662,7 +655,7 @@ fsRouter.post("/list", async (c) => {
             hash_info: hashInfo,
           }
         }),
-    )
+    ).then((items) => items.filter((item) => item !== null))
 
     let storagePageSize = 0
     if (storage) {
@@ -784,7 +777,7 @@ fsRouter.post("/get", async (c) => {
         await denyShareByMeta(
           c,
           user,
-          shareRes.share.files || [],
+          [...(shareRes.share.files || []), ...(shareRes.realPath ? [shareRes.realPath] : [])],
           body.password || "",
         )
       ) {
@@ -840,7 +833,7 @@ fsRouter.post("/get", async (c) => {
           created:
             (item as any).created || item.modified || new Date().toISOString(),
           modified: item.modified,
-          sign: item.sign || "",
+          sign: "",
           thumb: (item as any).thumb || "",
           type: item.type ?? 0,
           // F-016：subPath 是解码后的规范路径，前端把 raw_url 直接当 href/src
@@ -866,15 +859,12 @@ fsRouter.post("/get", async (c) => {
     }
 
     const { item, provider, rawUrl } = await getItem(reqPath, requestContext)
-    // 与 /fs/list 同源逻辑，见上方注释
-    const signPolicy = await getSignPolicy(c)
-    const signNeeded = await needDownloadSign(c, reqPath)
     const sign =
-      !item.is_dir && signNeeded
+      !item.is_dir && (await needDownloadSign(c, reqPath))
         ? await signDownloadPath(
             c,
             reqPath,
-            signPolicy.expiresIn || (await getSignExpiresIn(c)),
+            await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL),
           )
         : ""
     // raw_url 必须自带签名（Issue #66）。
@@ -916,7 +906,7 @@ fsRouter.post("/get", async (c) => {
         const parentMeta = await getNearestMeta(parentPath, c.env).catch(
           () => null,
         )
-        related = siblings
+        const candidates = siblings
           .filter((s: any) => {
             if (s.name === item.name || s.is_dir) return false
             if (isHidden(parentMeta, parentPath, s.name)) return false
@@ -925,7 +915,10 @@ fsRouter.post("/get", async (c) => {
               : s.name
             return sStem === stem
           })
-          .map((s: any) => ({
+        const visible = isWithinUserRoot(user, parentPath)
+          ? await filterReadableChildren(candidates, parentPath, user, body.password || "", c.env)
+          : []
+        related = visible.map((s) => ({
             name: s.name,
             size: s.size,
             is_dir: false,
@@ -933,7 +926,7 @@ fsRouter.post("/get", async (c) => {
             sign: "",
             thumb: (s as any).thumb || "",
             type: s.type ?? 0,
-          }))
+        }))
       } catch {
         // 获取关联文件失败不影响主文件响应
         related = []
@@ -1033,7 +1026,7 @@ fsRouter.post("/rename", async (c) => {
   // 重命名使用独立的 RENAME 权限位（此前误用 WRITE_CONTENT，导致「只有上传
   // 权限的用户也能改名」而「只授予 RENAME 的用户反被拒绝」）。
   if (!canRename(user)) return permissionDenied(c)
-  const { path: oldPath, name: newName } = await c.req.json().catch(() => ({}))
+  const { path: oldPath, name: newName, password } = await c.req.json().catch(() => ({}))
   let cleanName = ""
   try {
     validateDirPath(oldPath || "/")
@@ -1041,7 +1034,7 @@ fsRouter.post("/rename", async (c) => {
   } catch (e: any) {
     return c.json({ code: 400, message: e.message, data: null }, 400)
   }
-  const requestContext = getStorageRequestContext(c)
+  const requestContext = getStorageRequestContext(c, user, String(password || ""))
   try {
     const actualOldPath = getActualPath(user, oldPath || "/")
     if (await deniedByMetaWriteAcl(c, user, [actualOldPath]))
@@ -1049,6 +1042,7 @@ fsRouter.post("/rename", async (c) => {
     await renameItem(actualOldPath, cleanName, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
+    if (e instanceof StoragePermissionError) return permissionDenied(c)
     return c.json({ code: 500, message: safeErrorMessage(e), data: null })
   }
 })
@@ -1086,6 +1080,7 @@ fsRouter.post("/remove", async (c) => {
     await removeItems(actualDir, cleanNames, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
+    if (e instanceof StoragePermissionError) return permissionDenied(c)
     return c.json({ code: 500, message: safeErrorMessage(e), data: null })
   }
 })
@@ -1115,7 +1110,7 @@ fsRouter.post("/move", async (c) => {
   } catch (e: any) {
     return c.json({ code: 400, message: e.message, data: null }, 400)
   }
-  const requestContext = getStorageRequestContext(c)
+  const requestContext = getStorageRequestContext(c, user, String(password || ""))
   try {
     const actualSrcDir = getActualPath(user, src_dir || "/")
     const actualDstDir = getActualPath(user, dst_dir || "/")
@@ -1136,6 +1131,7 @@ fsRouter.post("/move", async (c) => {
     await moveItems(actualSrcDir, actualDstDir, cleanNames, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
+    if (e instanceof StoragePermissionError) return permissionDenied(c)
     return c.json({ code: 500, message: safeErrorMessage(e), data: null })
   }
 })
@@ -1165,7 +1161,7 @@ fsRouter.post("/copy", async (c) => {
   } catch (e: any) {
     return c.json({ code: 400, message: e.message, data: null }, 400)
   }
-  const requestContext = getStorageRequestContext(c)
+  const requestContext = getStorageRequestContext(c, user, String(password || ""))
   try {
     const actualSrcDir = getActualPath(user, src_dir || "/")
     const actualDstDir = getActualPath(user, dst_dir || "/")
@@ -1190,6 +1186,7 @@ fsRouter.post("/copy", async (c) => {
     await copyItems(actualSrcDir, actualDstDir, cleanNames, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
+    if (e instanceof StoragePermissionError) return permissionDenied(c)
     return c.json({ code: 500, message: safeErrorMessage(e), data: null })
   }
 })
@@ -1371,19 +1368,28 @@ fsRouter.post("/search", async (c) => {
       },
       c.env,
     )
-    return c.json({ code: 200, message: "success", data: result })
+    const content = result.content.map(
+      ({ parent, name, size, is_dir, created, modified, type }) => ({
+        parent,
+        name,
+        size,
+        is_dir,
+        created,
+        modified,
+        type,
+      }),
+    )
+    return c.json({
+      code: 200,
+      message: "success",
+      data: { content, total: result.total },
+    })
   } catch (e: any) {
     return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
   }
 })
 
-/**
- * `/fs/other` 允许透传给驱动的方法名白名单（S-5）。
- *
- * `method` 是用户可控字符串，驱动内部按方法名分发特权操作（S3/R2 用它签发
- * 直传 URL）。只在 API 层放行已知方法，避免未来某个驱动新增分支后，`/fs/other`
- * 立刻变成一条未经审计的越权入口。
- */
+/** Legacy aliases for the direct-upload endpoint. */
 const OTHER_METHOD_ALLOWLIST = new Set([
   "direct_upload",
   "get_direct_upload_info",
@@ -1409,48 +1415,15 @@ fsRouter.post("/other", async (c) => {
       400,
     )
   }
-  // FIX(H-8): `other` is a driver-specific privileged entry point. S3 uses it
-  // to mint presigned direct-upload URLs (s3/driver.ts:371-378), which is a
-  // write — it must obey the same gate as /fs/put. Without this, a guest could
-  // obtain a direct-upload URL and bypass the upload permission check.
-  //
-  // 体积边界说明：这里签发的直传 URL 由客户端直接写对象存储，数据不经过本站，
-  // 因此 MAX_UPLOAD / MAX_UPPART 覆盖不到该路径——上限由下游存储自行约束。
   if (!canWrite(user)) return permissionDenied(c)
-  // SEC-009：`other` 是驱动级特权入口（S3 用它签发直传 URL，属于写入），
-  // 必须与 /fs/put 一样受目录 meta.write_users 约束，否则受限用户能绕过目录
-  // 白名单拿到直传地址。目标路径与被写入的文件路径都要判。
-  const otherTargets = [reqPath]
-  if (typeof body?.file_name === "string" && body.file_name) {
-    otherTargets.push(`${reqPath === "/" ? "" : reqPath}/${body.file_name}`)
+  if (await deniedByMetaWriteAcl(c, user, [reqPath])) return permissionDenied(c)
+  const { dir, name } = splitUploadPath(reqPath)
+  // Legacy callers may send a full file path with an optional name override.
+  const override = body.name ?? body.fileName
+  if (override === undefined && body.file_name !== undefined) {
+    return directUpload(c, user, reqPath, body.file_name, body.file_size)
   }
-  if (await deniedByMetaWriteAcl(c, user, otherTargets)) {
-    return c.json(
-      { code: 403, message: "Write permission denied for this path", data: null },
-      403,
-    )
-  }
-  try {
-    const resolved = await resolvePath(reqPath)
-    if (resolved.isVirtual || !resolved.storage) {
-      throw new Error("failed get storage: storage not found")
-    }
-    const driver = await getDriver(resolved.storage.driver, resolved.storage)
-    if (typeof (driver as any).other === "function") {
-      const data = await (driver as any).other(method, resolved.relative, body)
-      return c.json({ code: 200, message: "success", data })
-    }
-    return c.json(
-      {
-        code: 500,
-        message: `Driver '${resolved.storage.driver}' does not support other method '${method}'`,
-        data: null,
-      },
-      500,
-    )
-  } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
-  }
+  return directUpload(c, user, dir, override ?? name, body.file_size)
 })
 
 // ---- batch_rename / regex_rename（与 Go server/handles/fsbatch.go 对齐）----
@@ -1599,7 +1572,7 @@ fsRouter.post("/recursive_move", async (c) => {
   if (await deniedByMetaReadAcl(c, user, srcPath, srcPassword)) {
     return permissionDenied(c)
   }
-  const requestContext = getStorageRequestContext(c)
+  const requestContext = getStorageRequestContext(c, user, srcPassword)
   try {
     // 预取目标目录现有文件名（用于 cancel/skip 冲突策略）
     let existing = new Set<string>()
@@ -1702,7 +1675,7 @@ fsRouter.post("/link", async (c) => {
     const driver = await getDriver(resolved.storage.driver, resolved.storage)
     try {
       const item = await driver.get(reqPath, resolved.physical ?? "/")
-      if (item && item.raw_url) {
+      if (item?.raw_url && !item.raw_url_private && !rawUrlNeedsPrivateHeaders(item.raw_url_headers)) {
         return c.json({
           code: 200,
           message: "success",
@@ -1724,12 +1697,12 @@ fsRouter.post("/link", async (c) => {
     // 即路径逐段编码 + **无条件**带签名（Go 不看 needSign；这里同样补齐，
     // 否则在 sign_all / enable_sign / 密码 meta 生效时复制出来的链接必然 401）。
     // 「?d」（强制 attachment 下载）TS 侧无对应语义，故不追加。
-    const sign = await signDownloadPath(c, reqPath, await getSignExpiresIn(c))
+    const sign = await signDownloadPath(c, reqPath, await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL))
     return c.json({
       code: 200,
       message: "success",
       data: {
-        url: `/api/p${encodeDownloadPath(reqPath)}?sign=${encodeURIComponent(sign)}`,
+        url: `/api/d${encodeDownloadPath(reqPath)}?sign=${encodeURIComponent(sign)}`,
       },
     })
   } catch (e: any) {
@@ -1743,89 +1716,71 @@ fsRouter.post("/get_direct_upload_info", async (c) => {
   const user = await getUserFromContext(c)
   if (!canWrite(user)) return permissionDenied(c)
   const { path, file_name, file_size } = await c.req.json().catch(() => ({}))
-  // 对齐 Go FsGetDirectUploadInfo 的四重校验：
-  //  1) file_name 必须是单层相对文件名（拒绝 / \ .. 与空值），否则可能签发
-  //     指向目标目录之外的直传凭证；
-  //  2) 目标目录需通过用户权限位，或 meta.write 强制开放（write_content_bypass）；
-  //  3) 目标目录需通过 meta.write_users 白名单；
-  //  4) 目标不得跨越存储挂载边界（单段文件名也可能命中嵌套挂载点）。
+  return directUpload(
+    c,
+    user,
+    getActualPath(user, path || "/"),
+    file_name,
+    file_size,
+  )
+})
+
+async function directUpload(
+  c: any,
+  user: any,
+  dirPath: string,
+  fileName: unknown,
+  fileSize: unknown,
+) {
   let cleanName: string
   try {
-    cleanName = validateFileName(file_name)
+    cleanName = decodePathFully(validateFileName(fileName))
   } catch (e: any) {
     return c.json({ code: 403, message: safeErrorMessage(e), data: null }, 403)
   }
-  const dirPath = getActualPath(user, path || "/")
   const dstPath = dirPath === "/" ? `/${cleanName}` : `${dirPath}/${cleanName}`
-  const parentMeta = await getNearestMeta(dirPath, c.env)
-  if (!canWrite(user) && !canWriteContentBypassUserPerms(parentMeta, dirPath)) {
+  if (!isWithinUserRoot(user, dirPath) || !isWithinUserRoot(user, dstPath)) {
     return permissionDenied(c)
   }
-  if (await deniedByMetaWriteAcl(c, user, [dirPath])) return permissionDenied(c)
-  // 挂载边界：目标文件与所在目录必须落在同一个存储挂载点内
-  const normMount = (s: any) =>
-    "/" + String(s?.mount_path || "").split("/").filter(Boolean).join("/")
-  try {
-    const [parentResolved, targetResolved] = await Promise.all([
-      resolvePath(dirPath),
-      resolvePath(dstPath),
-    ])
-    if (
-      normMount(parentResolved.storage) !== normMount(targetResolved.storage)
-    ) {
-      return permissionDenied(c)
-    }
-  } catch {
+  if (await deniedByMetaWriteAcl(c, user, [dirPath, dstPath])) {
     return permissionDenied(c)
   }
-  // Overwrite:false 时目标已存在则拒绝签发（对齐 Go）
-  if (c.req.header("Overwrite") === "false") {
-    try {
-      const { item } = await getItem(dstPath, getStorageRequestContext(c))
-      if (item) {
-        return c.json({ code: 403, message: "file exists", data: null }, 403)
-      }
-    } catch {
-      // 目标不存在 / 无法读取：继续签发流程
-    }
-  }
   try {
-    const resolved = await resolvePath(dirPath)
+    const resolved = await resolvePath(dirPath, c.env)
     if (resolved.isVirtual || !resolved.storage) {
       return c.json({ code: 200, message: "success", data: null })
     }
+    const target = await resolvePath(dstPath, c.env)
+    const relativeTarget = `${resolved.relative.replace(/\/$/, "")}/${cleanName}`
+    if (
+      target.isVirtual ||
+      target.storage?.mount_path !== resolved.storage.mount_path ||
+      target.relative !== relativeTarget
+    ) {
+      return permissionDenied(c)
+    }
+    if (c.req.header("Overwrite") === "false") {
+      const existing = await getItem(dstPath, getStorageRequestContext(c)).catch(
+        () => null,
+      )
+      if (existing?.item) {
+        return c.json({ code: 403, message: "file exists", data: null }, 403)
+      }
+    }
     const driver = await getDriver(resolved.storage.driver, resolved.storage)
-    const d = driver as any
-    // 优先使用驱动的直传能力
-    if (typeof d.getDirectUploadInfo === "function") {
-      const info = await d.getDirectUploadInfo(
+    if (typeof driver.getDirectUploadInfo === "function") {
+      const info = await driver.getDirectUploadInfo(
         resolved.relative,
         cleanName,
-        file_size,
+        typeof fileSize === "number" ? fileSize : undefined,
       )
       return c.json({ code: 200, message: "success", data: info })
-    }
-    // 回退到 other("direct_upload") / other("get_direct_upload_info")
-    if (typeof d.other === "function") {
-      for (const m of ["direct_upload", "get_direct_upload_info"]) {
-        try {
-          const info = await d.other(m, resolved.relative, {
-            file_name: cleanName,
-            file_size,
-          })
-          if (info) {
-            return c.json({ code: 200, message: "success", data: info })
-          }
-        } catch {
-          // 尝试下一个 method
-        }
-      }
     }
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
     return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
   }
-})
+}
 
 // ---- Multipart 分片上传（与官方前端 multipart.ts API 契约对齐）----
 // 服务层会话管理器：/fs/multipart/init | chunk | complete | status
@@ -2198,10 +2153,11 @@ async function fetchArchiveBytes(
   const maxBytes = parsePositiveIntEnv(
     c,
     "ARCHIVE_MAX_BYTES",
-    256 * 1024 * 1024,
+    16 * 1024 * 1024,
   )
   const declared = Number(resp.headers.get("content-length") || 0)
   if (Number.isFinite(declared) && declared > maxBytes) {
+    await resp.body?.cancel().catch(() => {})
     throw new Error(`archive exceeds the ${maxBytes} byte limit`)
   }
   if (!resp.body) {

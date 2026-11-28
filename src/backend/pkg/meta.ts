@@ -1,7 +1,7 @@
 import { getDb } from "../internal/model/db"
 import type { UserPermissionObj } from "./permission"
 import { isAdmin } from "./permission"
-import { canonicalVirtualPath } from "./path"
+import { canonicalVirtualPath, decodePathFully } from "./path"
 
 /**
  * Meta 消费层（对齐 Go server/common/check.go）。
@@ -183,6 +183,29 @@ export function canAccess(
   }
 
   return true
+}
+
+/** Filter metadata before exposing a directory's children to a caller. */
+export async function filterReadableChildren<T extends { name: string }>(
+  items: T[],
+  directory: string,
+  user: UserPermissionObj | null,
+  password: string,
+  env?: any,
+): Promise<T[]> {
+  const parent = canonicalVirtualPath(directory)
+  const parentMeta = await getNearestMeta(parent, env)
+  const visible: T[] = []
+  for (const item of items) {
+    const name = decodePathFully(item.name)
+    if (!name || name.includes("/") || name === "." || name === "..") continue
+    if (isHidden(parentMeta, parent, item.name)) continue
+    const target = `${parent === "/" ? "" : parent}/${name}`
+    if (canAccess(user, await getNearestMeta(target, env), target, password)) {
+      visible.push(item)
+    }
+  }
+  return visible
 }
 
 /**

@@ -7,6 +7,9 @@ import {
 } from "../../internal/driver/base"
 import { sortFileItems } from "../../internal/driver/sort"
 import { StrmAddition } from "./types"
+import type { StorageRequestContext } from "../../internal/op/storage"
+import { canAccess, getNearestMeta } from "../../pkg/meta"
+import { isWithinUserRoot } from "../../pkg/permission"
 
 interface RemoteTarget {
   driver: StorageDriver
@@ -125,7 +128,7 @@ export class StrmDriver implements StorageDriver {
       .join("/")
   }
 
-  private async getLink(path: string): Promise<string> {
+  private async getLink(path: string, requestContext?: StorageRequestContext): Promise<string> {
     let finalPath = path
     if (this.addition.encodePath) finalPath = this.encodePath(path)
     const prefix = this.addition.PathPrefix || "/d"
@@ -135,6 +138,14 @@ export class StrmDriver implements StorageDriver {
     const apiUrl = (this.addition.siteUrl || "").replace(/\/+$/, "")
     let url = `${apiUrl}${finalPath}`
     if (this.addition.withSign) {
+      if (requestContext) {
+        const { user, env, metaPassword } = requestContext
+        if (!user || !isWithinUserRoot(user, path) ||
+            !canAccess(user, await getNearestMeta(path, env), path, metaPassword)) {
+          const { StoragePermissionError } = await import("../../internal/op/storage")
+          throw new StoragePermissionError()
+        }
+      }
       // F-472：withSign 在管理界面可配置但驱动从未读取，开了全站下载签名
       // （sign_all / link_expiration / 密码 / read_users / enable_sign）的部署
       // 里每条 .strm 链接都会被 /d 的验签拦成 401。这里用同一套 HMAC
@@ -148,10 +159,10 @@ export class StrmDriver implements StorageDriver {
       // getDb() 无参调用同源，r2 驱动取绑定同款通道）保证两边一致；
       // 取不到 env（单测 / 非 Workers）时为 null，回退行为与传 {} 相同。
       const { getEnvCtx } = await import("../../internal/model/db")
-      const { getSignPolicy, signDownloadPath } = await import("../../pkg/sign")
-      const ctx = { env: getEnvCtx() }
-      const policy = await getSignPolicy(ctx)
-      const sign = await signDownloadPath(ctx, path, policy.expiresIn)
+      const { DEFAULT_DOWNLOAD_LINK_TTL, getSignExpiresIn, signDownloadPath } = await import("../../pkg/sign")
+      const ctx = { env: requestContext?.env ?? getEnvCtx() }
+      const expires = await getSignExpiresIn(ctx, DEFAULT_DOWNLOAD_LINK_TTL)
+      const sign = await signDownloadPath(ctx, path, expires)
       url += `${url.includes("?") ? "&" : "?"}sign=${encodeURIComponent(sign)}`
     }
     return url
@@ -303,6 +314,8 @@ export class StrmDriver implements StorageDriver {
   /** .strm 文件内容：可播放直链 URL */
   async createReadStream(
     physicalPath: string,
+    _options?: { start?: number; end?: number },
+    requestContext?: StorageRequestContext,
   ): Promise<ReadableStream<Uint8Array>> {
     const path = physicalPath || "/"
     const dir = dirname(path)
@@ -310,7 +323,7 @@ export class StrmDriver implements StorageDriver {
     const items = await this.list("", dir)
     const item = items.find((i) => i.name === name)
     if (!item || !item.sign) throw new Error(`[Strm] not found: ${path}`)
-    const link = await this.getLink(item.sign)
+    const link = await this.getLink(item.sign, requestContext)
     const bytes = new TextEncoder().encode(link)
     return new ReadableStream<Uint8Array>({
       start(controller) {

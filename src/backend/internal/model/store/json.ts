@@ -5,7 +5,7 @@
  * Cloudflare KV REST API、内存回退。行为与原实现完全一致。
  */
 import type { StoreBackend } from "./types"
-import { sanitizeProxyOrigin } from "./proxy"
+import { configuredKvProxyOrigin } from "./proxy"
 
 // 保持既有引用路径不变（scripts/_regress.mjs 通过 jsonMod 访问）
 export { sanitizeProxyOrigin } from "./proxy"
@@ -185,7 +185,7 @@ export function isWebKv(b: any): boolean {
  * kvDriver 用动态 import 引入：driver/kv.ts 需要本模块的
  * sanitizeProxyOrigin，静态互相导入会形成循环依赖。
  */
-function createProxyBinding(_origin: string, env: any): any {
+function createProxyBinding(env: any): any {
   const load = async () => (await import("./driver/kv")).kvDriver
 
   return {
@@ -258,16 +258,9 @@ export async function getKvBinding(envCtx?: any): Promise<{
   const kvPreferred =
     String(env?.DB_DRIVER || "").trim().toLowerCase() === "kv"
   if (kvPreferred && !nativeKv) {
-    let origin: any
-    try {
-      origin = env?.EO_KV_URLS || env?.__requestOrigin
-    } catch {
-      origin = undefined
-    }
-    const safeOrigin = sanitizeProxyOrigin(origin, env)
-    if (safeOrigin) {
+    if (configuredKvProxyOrigin(env)) {
       const proxyResult = {
-        binding: createProxyBinding(safeOrigin, env),
+        binding: createProxyBinding(env),
         platform: "EdgeOne KV (via Edge Function proxy)",
         mode: "proxy" as const,
       }
@@ -275,7 +268,7 @@ export async function getKvBinding(envCtx?: any): Promise<{
     }
     console.warn(
       "[DB] getKvBinding: KV proxy requested but no origin available " +
-        "(set EO_KV_URLS or ensure request origin is injected)",
+        "(set EO_KV_URLS to the deployment HTTPS origin)",
     )
   }
 

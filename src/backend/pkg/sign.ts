@@ -3,6 +3,7 @@ import { getJwtSecret } from "../server/middlewares"
 import { hmacSha256 } from "./crypto"
 import { canonicalVirtualPath } from "./path"
 import { getEnableSign } from "../internal/driver/storageopts"
+import { getEnabledGuest, isWithinUserRoot } from "./permission"
 
 /**
  * 下载链接签名（防盗链 / 链接过期）。
@@ -130,7 +131,7 @@ export async function isStorageSignEnabled(
 ): Promise<boolean> {
   try {
     const { resolvePath } = await import("../internal/model/db")
-    const resolved = await resolvePath(reqPath)
+    const resolved = await resolvePath(reqPath, c?.env)
     if (!resolved?.storage) return false
     return getEnableSign(resolved.storage)
   } catch {
@@ -151,17 +152,6 @@ export async function isEncryptPath(c: any, reqPath: string): Promise<boolean> {
   return metaCoversPath(meta.path, reqPath, !!meta.p_sub)
 }
 
-/**
- * 下载是否必须携带签名（对齐 Go server/middlewares.needSign）。
- *
- * Go 的 /d、/p 是「公开下载端点」，链路为
- *   PathParse → Down(sign.Verify) → downloadLimiter → handles.Down/Proxy
- * 全程没有 Auth 中间件。是否放行只取决于本函数：
- *   - sign_all 开启              → 需要签名
- *   - （TS 扩展）link_expiration → 需要签名
- *   - meta 设了密码且覆盖该路径  → 需要签名
- *   - 否则                       → 无需签名，直接公开访问
- */
 /**
  * meta 用 read_users 限定了可读用户但没有密码。Go 的 isEncrypt 不看这一项，
  * 于是这类路径的直链是公开的；本项目在 /fs/list、/fs/get 签发签名时已经按
@@ -194,10 +184,13 @@ async function isReadUsersRestricted(
   return false
 }
 
+/** 裸链只允许访问启用访客且位于访客根目录内的公开文件。 */
 export async function needDownloadSign(
   c: any,
   reqPath: string,
 ): Promise<boolean> {
+  const guest = getEnabledGuest(await getDb(c?.env))
+  if (!guest || !isWithinUserRoot(guest, reqPath)) return true
   const policy = await getSignPolicy(c)
   if (policy.enabled) return true
   if (await isReadUsersRestricted(c, reqPath)) return true
@@ -208,10 +201,9 @@ export async function needDownloadSign(
  * 签名有效期（**秒**，0 = 永不过期）。
  *
  * link_expiration 以小时配置、为 0 时表示永不过期（对齐 Go sign.Sign 在
- * LinkExpiration == 0 时走 NotExpired）。meta 密码保护路径即使未开
- * sign_all/link_expiration 也需要签发签名，此时返回 0（永久），与 Go 一致。
+ * LinkExpiration == 0 时走 NotExpired）。下载入口可提供非零的缺省有效期。
  */
-export async function getSignExpiresIn(c: any): Promise<number> {
+export async function getSignExpiresIn(c: any, fallback = 0): Promise<number> {
   try {
     const db = await getDb(c?.env)
     for (const s of db.settings || []) {
@@ -222,8 +214,10 @@ export async function getSignExpiresIn(c: any): Promise<number> {
       }
     }
   } catch {}
-  return 0
+  return fallback
 }
+
+export const DEFAULT_DOWNLOAD_LINK_TTL = 3600
 
 /**
  * 下载签名专用子密钥：由 JWT 签名密钥派生，但不直接复用同一字符串。
@@ -305,7 +299,7 @@ export async function appendDownloadSignToRawUrl(
   const sign = await signDownloadPath(
     c,
     virtualPath,
-    await getSignExpiresIn(c),
+    await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL),
   )
   return `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}sign=${sign}`
 }

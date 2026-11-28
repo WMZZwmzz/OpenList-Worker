@@ -14,6 +14,7 @@ import {
   writePersistedSecret,
 } from "./store/json"
 import { getStoreBackend, readCipher } from "./store/backend"
+import type { StoreBackend } from "./store/types"
 import { decodePathFully } from "../../pkg/path"
 
 // 保持外部（middlewares.ts / router.ts / admin.ts）对 getKvBinding / getKvStatus
@@ -1366,8 +1367,20 @@ const dbInflight = new WeakMap<object, Promise<any>>()
  * 测试可通过 __setStoreBackendLoaderForTest() 注入桩后端，用于统计
  * load/save 次数，锁定 getDb() 的缓存行为（见 db_cache.test.ts）。
  */
-let storeBackendLoader: (env: any) => Promise<any> = (env) =>
+let storeBackendLoader: (env: any) => Promise<StoreBackend> = (env) =>
   getStoreBackend(env)
+
+const snapshotRevisions = new WeakMap<object, string | null>()
+
+export function copyDbSnapshot(data: any) {
+  const copy = structuredClone(data)
+  if (snapshotRevisions.has(data)) snapshotRevisions.set(copy, snapshotRevisions.get(data)!)
+  return copy
+}
+
+function checkoutDb(data: any) {
+  return snapshotRevisions.has(data) ? copyDbSnapshot(data) : data
+}
 
 /**
  * 仅供测试：重置模块级缓存与内存快照，保证用例相互隔离。
@@ -1399,7 +1412,6 @@ export const __resetDbCacheForTest = () => {
   cachedFromEnv = false
   encryptionKeyWarned = false
   unsealKeyWarned = false
-  sealKeyMissingWarned = false
   plaintextMigrationLogged = false
   // 密钥派生缓存与「未变化字段跳过加密」缓存同样必须复位：
   // 用例会切换 DB_CIPHER / 密钥，缓存串味会让断言依赖执行顺序。
@@ -1457,9 +1469,11 @@ const loadDb = async (envCtx?: any) => {
   // 读取错误走同一条降级路径，否则它会以「未捕获异常」的形式抛出，
   // 让 /init/setup 只给前端一个没有原因的裸 500。
   let backend: Awaited<ReturnType<typeof storeBackendLoader>> | null = null
+  let snapshot: Awaited<ReturnType<NonNullable<StoreBackend["readSnapshot"]>>> | undefined
   try {
     backend = await storeBackendLoader(activeEnv)
-    const persisted = await backend.load(activeEnv)
+    snapshot = await backend.readSnapshot?.(activeEnv)
+    const persisted = snapshot ? snapshot.data : await backend.load(activeEnv)
     if (persisted) {
       // 只在数据里确实存在密文时才构造解密器（才需要解析密钥）：
       //   - DB_CIPHER=none（默认）且历史数据全为明文 → 完全不需要密钥，
@@ -1489,6 +1503,7 @@ const loadDb = async (envCtx?: any) => {
       }
       await unsealDb(persisted, decryptChain)
       memoryDb = persisted
+      if (snapshot) snapshotRevisions.set(memoryDb, snapshot.revision)
       ensureDefaultSettings(memoryDb)
       ensureDefaultStorages(memoryDb)
       ensureDefaultShares(memoryDb)
@@ -1587,6 +1602,7 @@ const loadDb = async (envCtx?: any) => {
   // Priority 2: In-Memory DB（模块级，进程内共享；重启即失，仅用于本地调试）
   // 注意：此分支明确标记为「不可信」，禁止写回持久化存储。
   memoryDb = JSON.parse(JSON.stringify(defaultDb))
+  if (snapshot) snapshotRevisions.set(memoryDb, snapshot.revision)
   ensureDefaultStorages(memoryDb)
   ensureDefaultShares(memoryDb)
   ensureDefaultPlugins(memoryDb)
@@ -1594,7 +1610,7 @@ const loadDb = async (envCtx?: any) => {
   return memoryDb
 }
 
-export const getDb = async (envCtx?: any) => {
+export const getDb = async (envCtx?: any, { fresh = false } = {}) => {
   if (envCtx) {
     globalEnvCtx = envCtx
   }
@@ -1608,15 +1624,15 @@ export const getDb = async (envCtx?: any) => {
   // 放大数十倍而变慢。只有当连 globalEnvCtx 都没有（进程刚启动、纯内存调试）
   // 时才无法缓存，此时退化为直读——不影响数据正确性，仅是性能兜底。
   const cacheKey = envCtx || resolveNoArgKey()
-  if (!cacheKey) return loadDb(envCtx)
+  if (!cacheKey || fresh) return checkoutDb(await loadDb(envCtx))
 
   // 1) Concurrent de-duplication: concurrent callers share a single KV read.
   const pending = dbInflight.get(cacheKey)
-  if (pending) return pending
+  if (pending) return checkoutDb(await pending)
 
   // 2) Short-TTL memoization: sequential calls in one request reuse the result.
   const hit = dbCache.get(cacheKey)
-  if (hit && Date.now() - hit.ts < DB_CACHE_TTL_MS) return hit.db
+  if (hit && Date.now() - hit.ts < DB_CACHE_TTL_MS) return checkoutDb(hit.db)
 
   const promise = loadDb(envCtx)
     .then((db) => {
@@ -1627,7 +1643,7 @@ export const getDb = async (envCtx?: any) => {
       dbInflight.delete(cacheKey)
     })
   dbInflight.set(cacheKey, promise)
-  return promise
+  return checkoutDb(await promise)
 }
 
 /**
@@ -1686,7 +1702,6 @@ let encryptionKeyWarned = false
 /** 一次性告警：数据中存在密文但拿不到密钥（避免每次加载都刷屏） */
 let unsealKeyWarned = false
 /** 一次性告警：配置了 DB_CIPHER 却没有密钥，只能明文落盘 */
-let sealKeyMissingWarned = false
 /** 一次性告警：静态加密处于关闭状态，敏感字段明文落盘 */
 let plaintextAtRestWarned = false
 /** 一次性提示：旧部署的密文在 DB_CIPHER=none 下会被自动迁移为明文 */
@@ -1797,8 +1812,7 @@ async function getEncryptionKey(envCtx?: any): Promise<string | null> {
     encryptionKeyWarned = true
     console.error(
       "[DB] No encryption key available: set JWT_SECRET. " +
-        "Encrypted fields cannot be decrypted and new sensitive fields will be " +
-        "stored in plaintext until a key becomes available.",
+      "Encrypted fields cannot be decrypted or saved until a key is available.",
     )
   }
   return null
@@ -2627,23 +2641,9 @@ export const saveDb = async (
     return false
   }
 
-  // 记录写入前的内存状态，供持久化失败时回滚。
-  //
-  // 稳定性不变量：**持久化失败后，失败的修改不得在内存/请求缓存中生效**。
-  // 历史实现先更新 memoryDb 与 dbCache、再尝试落盘，失败只抛错不回滚。
-  // 结果是「接口报 500，但当前实例的角色/权限/设置已按未保存的内容生效」——
-  // 调用方以为失败、系统却按新值运行（实测：保存失败后 getDb() 仍读到新 role）。
-  const previousDb = memoryDb
-  const previousTrusted = dbTrusted
-
-  memoryDb = data
   dbWriteBlocked = false
-  // Refresh the request cache so any getDb() later in this request observes
-  // the write rather than a pre-write snapshot.
-  // 无参调用会以 globalEnvCtx 为键命中缓存，因此这里也同步刷新该键，
-  // 否则「写后读」在无参路径上可能读到 TTL 内的旧快照。
   const cacheKey = envCtx || resolveNoArgKey()
-  if (cacheKey) dbCache.set(cacheKey, { ts: Date.now(), db: data })
+  const loadedRevision = snapshotRevisions.get(data)
 
   // `activeEnv` 已在本函数开头解析（写前守卫也依赖它），这里只需通过可注入的
   // storeBackendLoader 取后端，便于测试统计 load/save 次数。
@@ -2676,7 +2676,7 @@ export const saveDb = async (
     )
     const fieldCipher =
       cipher === "none" ? null : await resolveFieldCipher(activeEnv)
-    if (cipher === "none" && !plaintextAtRestWarned && !sealKeyMissingWarned) {
+    if (cipher === "none" && !plaintextAtRestWarned) {
       // 显式 DB_CIPHER=none 是刻意关闭加密（见本文件「静态加密」注释块），但关闭不等于
       // 安全：明文落盘时口令哈希、otp_secret、驱动密钥都能被读到存储的人拿走。
       // 这里只提示一次，避免每次写库都刷屏。
@@ -2687,28 +2687,27 @@ export const saveDb = async (
           "EdgeOne / ESA / 自托管需在各自平台的环境变量中配置）。",
       )
     }
-    if (cipher !== "none" && !fieldCipher && !sealKeyMissingWarned) {
-      // 只在首次告警：密钥缺失会持续到密钥可用为止，逐次写入都打印只会刷屏。
-      sealKeyMissingWarned = true
-      console.error(
-        `[DB] DB_CIPHER=${cipher} but no encryption key is available; ` +
-          "sensitive fields will be stored in PLAINTEXT. Set JWT_SECRET.",
-      )
+    if (cipher !== "none" && !fieldCipher && backend.name !== "memory") {
+      throw new Error(`DB_CIPHER=${cipher} requires an available encryption key`)
     }
     const sealed = await sealDb(data, fieldCipher)
     console.log(
       `[DB] saveDb: sealed data size=${JSON.stringify(sealed).length} bytes`,
     )
-    await backend.save(sealed, activeEnv)
-  } catch (err: any) {
-    // 回滚内存与请求缓存：持久化没成功，就不能让本次修改在本实例内可见，
-    // 否则会出现「报错但已生效」的不一致状态。
-    memoryDb = previousDb
-    dbTrusted = previousTrusted
-    if (cacheKey) {
-      if (previousDb) dbCache.set(cacheKey, { ts: Date.now(), db: previousDb })
-      else dbCache.delete(cacheKey)
+    if (backend.commitSnapshot) {
+      const expected = loadedRevision === undefined && options?.force
+        ? (await backend.readSnapshot!(activeEnv)).revision
+        : loadedRevision ?? null
+      const revision = JSON.stringify(sealed)
+      if (!(await backend.commitSnapshot(expected, revision, activeEnv))) {
+        throw new Error("configuration changed concurrently; reload and retry the change")
+      }
+      snapshotRevisions.set(data, revision)
+    } else if (!(await backend.save(sealed, activeEnv))) {
+      throw new Error("storage backend did not persist the configuration")
     }
+  } catch (err: any) {
+    if (cacheKey) dbCache.delete(cacheKey)
     console.error(
       `[DB] saveDb FAILED: backend=${backend?.name}, error=${err?.message || err}`,
       `stack=${err?.stack?.substring(0, 500) || ""}`,
@@ -2718,6 +2717,8 @@ export const saveDb = async (
     )
   }
 
+  memoryDb = checkoutDb(data)
+  if (cacheKey) dbCache.set(cacheKey, { ts: Date.now(), db: memoryDb })
   console.log(
     `[DB] Successfully persisted ${data.storages?.length || 0} storages to ${backend.name}`,
   )

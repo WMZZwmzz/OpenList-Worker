@@ -4,6 +4,7 @@ import {
 } from "../../internal/driver/base"
 import { sortFileItems } from "../../internal/driver/sort"
 import { AliasAddition, AliasPathPair } from "./types"
+import type { StorageRequestContext } from "../../internal/op/storage"
 
 export class AliasDriver implements StorageDriver {
   private addition: AliasAddition
@@ -224,32 +225,34 @@ export class AliasDriver implements StorageDriver {
     throw new Error(`[Alias] '${clean}' not found`)
   }
 
-  async mkdir(virtualPath: string, physicalPath: string): Promise<void> {
+  async mkdir(virtualPath: string, physicalPath: string, context?: StorageRequestContext): Promise<void> {
     const targets = this.getTargetsForPath(physicalPath)
     if (targets.length === 0) {
       throw new Error(`[Alias] no target found for path ${physicalPath}`)
     }
     const { makeDirectory } = await import("../../internal/op/storage")
-    await makeDirectory(targets[0].targetFullPath)
+    await makeDirectory(targets[0].targetFullPath, context)
   }
 
   async rename(
     virtualPath: string,
     physicalPath: string,
     newName: string,
+    context?: StorageRequestContext,
   ): Promise<void> {
     const targets = this.getTargetsForPath(physicalPath)
     if (targets.length === 0) {
       throw new Error(`[Alias] no target found for path ${physicalPath}`)
     }
     const { renameItem } = await import("../../internal/op/storage")
-    await renameItem(targets[0].targetFullPath, newName)
+    await renameItem(targets[0].targetFullPath, newName, context)
   }
 
   async remove(
     virtualPath: string,
     physicalPath: string,
     names: string[],
+    context?: StorageRequestContext,
   ): Promise<void> {
     // physicalPath 是目标项自身的路径（op/storage.ts removeItems 逐项调用），
     // 而 removeItems 需要「父目录 + names」（内部会再拼 name）；直接把项路径
@@ -258,7 +261,7 @@ export class AliasDriver implements StorageDriver {
     const targets = this.getTargetsForPath(dirPath)
     if (targets.length === 0) return
     const { removeItems } = await import("../../internal/op/storage")
-    await removeItems(targets[0].targetFullPath, names)
+    await removeItems(targets[0].targetFullPath, names, context)
   }
 
   async move(
@@ -267,6 +270,7 @@ export class AliasDriver implements StorageDriver {
     names: string[],
     srcPhys: string,
     dstPhys: string,
+    context?: StorageRequestContext,
   ): Promise<void> {
     // srcPhys/dstPhys 是源/目标项自身的路径（已含 name），moveItems 需要的
     // 是各自所在父目录（内部会再拼 name）；传项路径会得到 <item>/<name>，
@@ -283,6 +287,8 @@ export class AliasDriver implements StorageDriver {
       srcTargets[0].targetFullPath,
       dstTargets[0].targetFullPath,
       names,
+      context,
+      dstPhys.split("/").pop(),
     )
   }
 
@@ -292,6 +298,7 @@ export class AliasDriver implements StorageDriver {
     names: string[],
     srcPhys: string,
     dstPhys: string,
+    context?: StorageRequestContext,
   ): Promise<void> {
     // 同 move：srcPhys/dstPhys 是项自身路径，copyItems 需要各自所在父目录。
     const srcDirPath = this.parentPath(srcPhys)
@@ -306,6 +313,8 @@ export class AliasDriver implements StorageDriver {
       srcTargets[0].targetFullPath,
       dstTargets[0].targetFullPath,
       names,
+      context,
+      dstPhys.split("/").pop(),
     )
   }
 
@@ -313,12 +322,13 @@ export class AliasDriver implements StorageDriver {
     virtualPath: string,
     physicalPath: string,
     content: Uint8Array,
+    context?: StorageRequestContext,
   ): Promise<void> {
     const targets = this.getTargetsForPath(physicalPath)
     if (targets.length === 0) {
       throw new Error(`[Alias] no target found for upload path ${physicalPath}`)
     }
     const { putItem } = await import("../../internal/op/storage")
-    await putItem(targets[0].targetFullPath, content)
+    await putItem(targets[0].targetFullPath, content, context)
   }
 }

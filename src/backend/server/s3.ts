@@ -5,6 +5,7 @@ import {
   getItem,
   putItem,
   removeItems,
+  StoragePermissionError,
 } from "../internal/op/storage"
 import { safeErrorMessage } from "../pkg/errs"
 import { appendDownloadSignToRawUrl } from "../pkg/sign"
@@ -21,6 +22,7 @@ import {
   canWrite as canWriteMeta,
   canWriteContentBypassUserPerms,
   getNearestMeta,
+  filterReadableChildren,
 } from "../pkg/meta"
 import type { Meta } from "../pkg/meta"
 import { safeDecodeComponent } from "../pkg/path"
@@ -215,8 +217,10 @@ s3Router.get("/", async (c) => {
   if (!user) return s3Error("AccessDenied", "Authentication required", 403)
   try {
     // 仅列出用户根目录之下的「bucket」——受限 base_path 的用户不应看到整站挂载点
-    const res = await listItems(getActualPath(user, "/"), getCtx(c, user))
-    const buckets = (res.content || [])
+    const root = getActualPath(user, "/")
+    if (await metaReadDenied(c, user, root)) return s3Error("AccessDenied", "Permission denied", 403)
+    const res = await listItems(root, getCtx(c, user))
+    const buckets = (await filterReadableChildren(res.content, root, user, "", c.env))
       .filter((it: any) => it.is_dir)
       .map(
         (it: any) =>
@@ -376,6 +380,7 @@ s3Router.delete("/*", async (c) => {
     await removeItems(dir, [name], getCtx(c, user))
     return new Response(null, { status: 204 })
   } catch (e: any) {
+    if (e instanceof StoragePermissionError) return s3Error("AccessDenied", "Permission denied", 403)
     return s3Error("NoSuchKey", safeErrorMessage(e), 404)
   }
 })

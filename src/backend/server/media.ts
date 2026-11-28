@@ -18,11 +18,12 @@ import {
 import { getNearestMeta, canAccess } from "../pkg/meta"
 import { isAdmin, isWithinUserRoot, UserRole } from "../pkg/permission"
 import { encodeDownloadPath } from "../pkg/path"
-import { getSignPolicy, signDownloadPath } from "../pkg/sign"
-import { isSafeUrl } from "../pkg/http"
+import { DEFAULT_DOWNLOAD_LINK_TTL, getSignExpiresIn, signDownloadPath } from "../pkg/sign"
+import { fetchWithAddressPolicy, isSafeUrl } from "../pkg/http"
 import { encrypt, decrypt } from "../pkg/crypto"
+import { streamToBuffer } from "../pkg/stream"
 import { getItem, putItem, readFileRange } from "../internal/op/storage"
-import { resolvePath } from "../internal/model/db"
+import { getDb, resolvePath } from "../internal/model/db"
 import { canUseProxyEndpoint, normalizeExtList } from "../internal/driver/proxy"
 import {
   baseNameOf,
@@ -50,6 +51,7 @@ import {
   getSettingsMap,
   getUserData,
   isTypeEnabled,
+  mediaAccountStamp,
   listFavorites,
   listResume,
   listScanPaths,
@@ -57,6 +59,7 @@ import {
   queryItems,
   readThumb,
   repairItemScanPath,
+  revokeMediaCredential,
   saveMediaDb,
 } from "../internal/media/store"
 import { getScanProgress, isScanRunning, scanMedia } from "../internal/media/scan"
@@ -534,8 +537,7 @@ mediaRouter.get("/stream_url", async (c) => {
   if (!(await pathReadable(c.env, user, path))) {
     return fail(c, "资源不存在", 404)
   }
-  const policy = await getSignPolicy(c)
-  const expires = policy.expiresIn
+  const expires = await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL)
   const origin = originOf(c)
   const downloadPath = encodeDownloadPath(path)
   // /d 用普通签名；/p 用 scope=media 的签名 —— raw 路由据此跳过
@@ -571,13 +573,13 @@ mediaRouter.get("/strm", async (c) => {
     return fail(c, "资源不存在", 404)
   }
   // 按用户签发的链接必须遵守 link_expiration，不能给永久签名
-  const policy = await getSignPolicy(c)
+  const expires = await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL)
   const content = await renderStrmContent(
     c.env,
     settings.media_strm_template || "{site_url}/d{path}?sign={sign}",
     originOf(c),
     path,
-    policy.expiresIn,
+    expires,
   )
   const title =
     item.video_type === "tv" && ep > 0
@@ -593,12 +595,9 @@ mediaRouter.get("/strm", async (c) => {
 
 /** 单文件路径的 meta 可读性（/stream_url?path= 分支） */
 async function pathReadable(env: any, user: any, path: string) {
-  try {
-    const meta = await getNearestMeta(path, env)
-    return canAccess(user, meta, path, "")
-  } catch {
-    return true
-  }
+  if (!user || !isWithinUserRoot(user, path)) return false
+  const meta = await getNearestMeta(path, env)
+  return canAccess(user, meta, path, "")
 }
 
 // ==================== 管理端路由 ====================
@@ -1239,6 +1238,7 @@ mediaAdminRouter.post("/import", async (c) => {
 // ==================== 应用密钥（管理员 + 用户自助） ====================
 
 const appKeyPlainOf = async (c: any, row: MediaAppKey): Promise<string> => {
+  if (row.revoked_at) return ""
   if (row.enc) {
     try {
       return await decrypt(row.enc, await getJwtSecret(c))
@@ -1251,7 +1251,7 @@ const appKeyPlainOf = async (c: any, row: MediaAppKey): Promise<string> => {
 
 const listKeysDto = (db: any, userId?: number) =>
   db.app_keys
-    .filter((k: MediaAppKey) => !userId || k.user_id === userId)
+    .filter((k: MediaAppKey) => !k.revoked_at && (!userId || k.user_id === userId))
     .map((k: MediaAppKey) => ({
       id: k.id,
       name: k.name,
@@ -1277,7 +1277,7 @@ const denyKeyCreate = async (c: any, user: any) => {
   }
   const db = await getMediaDb(c.env)
   const ownerId = user.id || 1
-  const owned = db.app_keys.filter((k) => k.user_id === ownerId).length
+  const owned = db.app_keys.filter((k) => !k.revoked_at && k.user_id === ownerId).length
   if (owned >= MAX_APP_KEYS_PER_USER) {
     return fail(c, `应用密钥数量已达上限（${MAX_APP_KEYS_PER_USER}）`, 400)
   }
@@ -1286,13 +1286,16 @@ const denyKeyCreate = async (c: any, user: any) => {
 
 const createKey = async (c: any, user: any, name: string) => {
   const db = await getMediaDb(c.env)
+  const owner = (await getDb(c.env)).users.find((row: any) => row.id === user.id)
+  if (!owner || owner.disabled) throw new Error("Application key owner is unavailable")
   const plain = randomToken("olmp_")
   const row: MediaAppKey = {
     id: nextId(db),
-    user_id: user?.id || 1,
+    user_id: owner.id,
     name: name || "Media Key",
     prefix: plain.slice(0, 10),
     secret: await sha256Hex(plain),
+    account_stamp: mediaAccountStamp(owner),
     enc: await encrypt(plain, await getJwtSecret(c)),
     last_used_at: null,
     created_at: new Date().toISOString(),
@@ -1305,6 +1308,17 @@ const createKey = async (c: any, user: any, name: string) => {
     prefix: row.prefix,
     key: plain,
   }
+}
+
+async function deleteAppKey(c: any, db: Awaited<ReturnType<typeof getMediaDb>>, row: MediaAppKey) {
+  const plain = row.secret ? "" : await appKeyPlainOf(c, row)
+  const digest = row.secret || (plain ? await sha256Hex(plain) : "")
+  await revokeMediaCredential(c.env, digest)
+  row.revoked_at = new Date().toISOString()
+  row.secret = digest
+  delete row.enc
+  delete row.plain
+  await saveMediaDb(c.env, db)
 }
 
 mediaAdminRouter.get("/appkey/list", async (c) => {
@@ -1323,8 +1337,8 @@ mediaAdminRouter.post("/appkey/create", async (c) => {
 mediaAdminRouter.post("/appkey/delete", async (c) => {
   const id = Number(c.req.query("id") || 0)
   const db = await getMediaDb(c.env)
-  db.app_keys = db.app_keys.filter((k) => k.id !== id)
-  await saveMediaDb(c.env, db)
+  const row = db.app_keys.find((k) => k.id === id && !k.revoked_at)
+  if (row) await deleteAppKey(c, db, row)
   return ok(c)
 })
 
@@ -1355,11 +1369,10 @@ meAppkeyRouter.post("/delete", async (c) => {
   const user = await getUserFromContext(c)
   const id = Number(c.req.query("id") || 0)
   const db = await getMediaDb(c.env)
-  const row = db.app_keys.find((k) => k.id === id)
+  const row = db.app_keys.find((k) => k.id === id && !k.revoked_at)
   if (!row) return fail(c, "not found", 404)
   if (row.user_id !== user?.id && !isAdmin(user)) return fail(c, "forbidden", 403)
-  db.app_keys = db.app_keys.filter((k) => k.id !== id)
-  await saveMediaDb(c.env, db)
+  await deleteAppKey(c, db, row)
   return ok(c)
 })
 
@@ -1434,6 +1447,7 @@ async function fetchCoverSafely(
   maxRedirects = 4,
 ): Promise<{ data: Uint8Array; mime: string } | null> {
   let current = rawUrl
+  const signal = AbortSignal.timeout(20_000)
   for (let i = 0; i < maxRedirects; i++) {
     let u: URL
     try {
@@ -1443,32 +1457,33 @@ async function fetchCoverSafely(
     }
     if (!/^https?:$/.test(u.protocol)) return null
     if (!coverHostAllowed(u.hostname)) return null
-    if (!isSafeUrl(current, COVER_HOSTS)) return null
-
     // 豆瓣图床靠 Referer 防盗链：空 Referer 直接 403，带站点 Referer 才放行
     const referer = /(?:^|\.)douban(?:io)?\.com$/i.test(u.hostname)
       ? "https://www.douban.com/"
       : ""
-    const res = await fetch(current, {
+    const res = await fetchWithAddressPolicy(current, {
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122 Safari/537.36",
         Accept: "image/*",
         ...(referer ? { Referer: referer } : {}),
       },
-      redirect: "manual",
-      signal: AbortSignal.timeout(20_000),
-    }).catch(() => null)
+      signal,
+    }, "Media cover").catch(() => null)
     if (!res) return null
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location")
+      await res.body?.cancel().catch(() => {})
       if (!loc) return null
-      current = new URL(loc, current).toString()
+      try { current = new URL(loc, current).toString() } catch { return null }
       continue
     }
-    if (!res.ok) return null
-    const data = new Uint8Array(await res.arrayBuffer())
-    if (data.length === 0 || data.length > 8 * 1024 * 1024) return null
+    if (!res.ok || !res.body) {
+      await res.body?.cancel().catch(() => {})
+      return null
+    }
+    const data = await streamToBuffer(res.body, 8 * 1024 * 1024).catch(() => null)
+    if (!data?.length) return null
     const mime = sniffImageMime(data)
     if (!mime) return null
     return { data, mime }
@@ -1496,14 +1511,16 @@ async function fetchCoverFromGateway(
   if (!/^https?:$/.test(u.protocol)) return null
   if (!COVER_GATEWAY_HOSTS.includes(u.hostname.toLowerCase())) return null
 
-  const res = await fetch(rawUrl, {
+  const res = await fetchWithAddressPolicy(rawUrl, {
     headers: { "User-Agent": "OpenList-Media/1.0", Accept: "image/*" },
-    redirect: "manual",
     signal: AbortSignal.timeout(20_000),
-  }).catch(() => null)
-  if (!res || !res.ok) return null
-  const data = new Uint8Array(await res.arrayBuffer())
-  if (data.length === 0 || data.length > 8 * 1024 * 1024) return null
+  }, "Media cover gateway").catch(() => null)
+  if (!res?.ok || !res.body) {
+    await res?.body?.cancel().catch(() => {})
+    return null
+  }
+  const data = await streamToBuffer(res.body, 8 * 1024 * 1024).catch(() => null)
+  if (!data?.length) return null
   const mime = sniffImageMime(data)
   return mime ? { data, mime } : null
 }
@@ -1521,7 +1538,7 @@ mediaPublicRouter.get("/media/proxy", async (c) => {
   if (!found && settingBool(settings, "media_cover_gateway", false)) {
     let originalTrusted = false
     try {
-      originalTrusted = isSafeUrl(raw, COVER_HOSTS)
+      originalTrusted = coverHostAllowed(new URL(raw).hostname) && isSafeUrl(raw)
     } catch {
       originalTrusted = false
     }
@@ -1574,6 +1591,7 @@ mediaPublicRouter.get("/media/thumb", async (c) => {
 export const mediaHelpers = {
   itemPath,
   canAccessItem,
+  pathReadable,
   serializeItem,
   applyProgress,
   sha256Hex,

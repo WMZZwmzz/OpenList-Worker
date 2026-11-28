@@ -382,7 +382,7 @@ export class S3Driver implements StorageDriver {
       throw new Error("Direct upload is not enabled")
     }
     await this.checkDogeToken()
-    const remoteDir = this.getRemotePath(dstDir)
+    const remoteDir = joinPath(this.addition.root_folder_path || "/", dstDir)
     return await this.client.getDirectUploadInfo(
       remoteDir,
       fileName,
@@ -391,12 +391,4 @@ export class S3Driver implements StorageDriver {
     )
   }
 
-  async other(method: string, path: string, body?: any): Promise<any> {
-    if (method === "direct_upload" || method === "get_direct_upload_info") {
-      const fileName = body?.name || body?.fileName || getBaseName(path)
-      const dstDir = getDirName(path)
-      return await this.getDirectUploadInfo(dstDir, fileName)
-    }
-    throw new Error(`Unsupported method ${method}`)
-  }
 }

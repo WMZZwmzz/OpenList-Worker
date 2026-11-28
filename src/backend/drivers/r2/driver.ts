@@ -711,18 +711,6 @@ export class R2Driver implements StorageDriver {
     })
   }
 
-  async other(method: string, path: string, body?: any): Promise<any> {
-    if (method === "direct_upload" || method === "get_direct_upload_info") {
-      const fileName = body?.name || body?.fileName || getBaseName(path)
-      const dstDir = getDirName(path)
-      return await this.getDirectUploadInfo(dstDir, fileName)
-    }
-    if (this.resolveMode() === "api") {
-      return await this.api().other(method, path, body)
-    }
-    throw new Error(`Unsupported method ${method}`)
-  }
-
   async getDirectUploadInfo(
     dstDir: string,
     fileName: string,

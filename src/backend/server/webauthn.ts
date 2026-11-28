@@ -1,4 +1,5 @@
 import { Hono } from "hono"
+import { saveSecurityRecord, takeSecurityRecord } from "../internal/model/store/security-record"
 import { sign } from "hono/jwt"
 import { getDb, saveDb } from "../internal/model/db"
 import {
@@ -298,116 +299,29 @@ const CHALLENGE_TTL_MS = 5 * 60 * 1000
 const UP_FLAG = 0x01
 const UV_FLAG = 0x04
 
-/**
- * 无持久化后端时的兜底挑战表（进程内，单实例语义）。
- *
- * 边界：内存模式部署本就无法跨实例协作，挑战也只在该实例内有效——这与
- * 「凭据本身也存在内存里」是同一级别的一致性，不会额外削弱安全性。
- * 必须带 TTL 与容量上限，避免被扫描式请求撑爆内存。
- */
-const localChallenges = new Map<string, { data: SessionData; exp: number }>()
-const LOCAL_CHALLENGE_MAX = 1000
-
-function pruneLocalChallenges(): void {
-  const now = Date.now()
-  for (const [k, v] of localChallenges) {
-    if (v.exp < now) localChallenges.delete(k)
-  }
-  // 仍然超限时按插入顺序淘汰最旧条目
-  while (localChallenges.size > LOCAL_CHALLENGE_MAX) {
-    const oldest = localChallenges.keys().next().value
-    if (oldest === undefined) break
-    localChallenges.delete(oldest)
-  }
-}
-
-/** 导出供测试使用（F-036：挑战单次消费回归）。 */
+/** Persist the challenge once so every instance consumes the same record. */
 export async function issueChallenge(c: any, sd: SessionData): Promise<string> {
-  const id = b64urlEncode(newChallenge())
+  const id = Array.from(newChallenge(), (byte) => byte.toString(16).padStart(2, "0")).join("")
   const exp = Date.now() + CHALLENGE_TTL_MS
-
-  // 先写进程内兜底表：**无论持久化是否可用都要写**。
-  //
-  // 为什么不能「持久化成功就 return」：writePersistedSecret 在驱动不可用时会
-  // 记录日志后仍然返回真值，无法作为「确实写进去了」的依据。实测按返回值提前
-  // return 会导致挑战哪儿都没存，所有 passkey 登录恒定报「invalid or expired」。
-  // 兜底表保证单实例内始终可用；持久化成功则额外获得跨实例能力。
-  pruneLocalChallenges()
-  localChallenges.set(id, { data: sd, exp })
-
-  try {
-    const { writePersistedSecret } = await import("../internal/model/db")
-    await writePersistedSecret(
-      c.env,
-      CHALLENGE_PREFIX + id,
-      JSON.stringify({ ...sd, exp }),
-    )
-  } catch {
-    // 无持久化后端：仅依赖上面的进程内兜底表
-  }
+  await saveSecurityRecord(c.env, CHALLENGE_PREFIX + id, JSON.stringify({
+    ...sd,
+    exp,
+  }), exp)
   return id
 }
 
-/**
- * 作废某个 challenge 在**两份存储**里的副本（F-036）。
- *
- * 挑战是双写的（进程内 localChallenges + 持久化后端），历史实现命中本地只删
- * 本地、命中持久化只写空持久化，于是同一 challenge 最多可被消费两次（一次走各
- * 自的副本）。消费时必须把两份都清掉。
- */
-async function invalidateChallenge(c: any, id: string): Promise<void> {
-  localChallenges.delete(id)
+export async function consumeChallenge(c: any, id: string): Promise<SessionData | null> {
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(id)) return null
   try {
-    const { writePersistedSecret } = await import("../internal/model/db")
-    await writePersistedSecret(c.env, CHALLENGE_PREFIX + id, "")
-  } catch {
-    // 无持久化后端：只有本地副本需要清理（已在上方完成）
-  }
-}
-
-/** 导出供测试使用（F-036：挑战单次消费回归）。 */
-export async function consumeChallenge(
-  c: any,
-  id: string,
-): Promise<SessionData | null> {
-  if (!id) return null
-
-  // 1) 进程内兜底表（读取即删除 = 单次使用）
-  const local = localChallenges.get(id)
-  if (local) {
-    // 同时作废持久化副本，否则同一 (id, assertion) 还能从持久化路径再换一次 JWT
-    await invalidateChallenge(c, id)
-    return local.exp < Date.now() ? null : local.data
-  }
-
-  // 2) 持久化后端
-  const { readPersistedSecret, writePersistedSecret } = await import(
-    "../internal/model/db"
-  )
-  const key = CHALLENGE_PREFIX + id
-  let raw: string | null = null
-  try {
-    raw = await readPersistedSecret(c.env, key)
-  } catch {
-    return null
-  }
-  // 一次性消费：无论后续校验是否通过，都先把该挑战作废（两份存储一起清）
-  try {
-    await writePersistedSecret(c.env, key, "")
-  } catch {}
-  localChallenges.delete(id)
-  if (!raw) return null
-  try {
-    const data = JSON.parse(String(raw))
-    if (!data || typeof data.exp !== "number" || data.exp < Date.now()) {
-      return null
-    }
+    const raw = await takeSecurityRecord(c.env, CHALLENGE_PREFIX + id)
+    if (!raw) return null
+    const data = JSON.parse(raw)
+    if (!data || !Number.isFinite(data.exp) || data.exp <= Date.now()) return null
     return data as SessionData
   } catch {
     return null
   }
 }
-
 /**
  * 校验 clientDataJSON.origin：必须是本站源或与 rpId 一致。
  * WebAuthn 规范要求 RP 校验 origin，防止同 rpId 下的跨源钓鱼。

@@ -3,11 +3,14 @@
  * Uses native fetch — compatible with Cloudflare Workers and Node.js 18+.
  */
 
+import { streamToBuffer } from "./stream"
+
 export interface FetchConfig {
   headers?: Record<string, string>
   params?: Record<string, string>
   timeout?: number
   signal?: AbortSignal
+  maxResponseBytes?: number
   /** Alias kept for API compatibility */
   responseType?: "json" | "arraybuffer" | "text"
 }
@@ -20,6 +23,8 @@ export interface HttpResponse<T = any> {
 }
 
 const DEFAULT_TIMEOUT = 30_000
+const DEFAULT_RESPONSE_LIMIT = 16 * 1024 * 1024
+const ERROR_RESPONSE_LIMIT = 64 * 1024
 
 function buildUrl(url: string, params?: Record<string, string>): string {
   if (!params || Object.keys(params).length === 0) return url
@@ -27,13 +32,13 @@ function buildUrl(url: string, params?: Record<string, string>): string {
   return `${url}${url.includes("?") ? "&" : "?"}${qs}`
 }
 
-async function fetchWithTimeout(
+async function fetchBuffered<T>(
   url: string,
   init: RequestInit,
-  timeout: number,
-  externalSignal?: AbortSignal | null,
-): Promise<Response> {
+  config?: Omit<FetchConfig, "responseType"> & { responseType?: string },
+): Promise<HttpResponse<T>> {
   const controller = new AbortController()
+  const externalSignal = config?.signal
   // F-059: FetchConfig.signal used to be silently dropped (`signal:` below
   // overwrote anything in `init`). Merge the caller's signal with the timeout
   // controller so cancellation propagates in both directions.
@@ -47,9 +52,10 @@ async function fetchWithTimeout(
       listenerAttached = true
     }
   }
-  const id = setTimeout(() => controller.abort(), timeout)
+  const id = setTimeout(() => controller.abort(), config?.timeout ?? DEFAULT_TIMEOUT)
   try {
-    return await fetch(url, { ...init, signal: controller.signal })
+    const response = await fetch(url, { ...init, signal: controller.signal })
+    return await parseResponse<T>(response, config?.responseType, config?.maxResponseBytes)
   } finally {
     clearTimeout(id)
     if (listenerAttached) {
@@ -61,6 +67,7 @@ async function fetchWithTimeout(
 async function parseResponse<T>(
   res: Response,
   responseType?: string,
+  maxResponseBytes = DEFAULT_RESPONSE_LIMIT,
 ): Promise<HttpResponse<T>> {
   const headers: Record<string, string> = {}
   res.headers.forEach((v, k) => {
@@ -68,31 +75,29 @@ async function parseResponse<T>(
   })
 
   if (!res.ok) {
-    let errBody: any
+    let errBody: unknown = ""
     try {
-      errBody = await res.json()
+      const bytes = res.body && await streamToBuffer(res.body, ERROR_RESPONSE_LIMIT)
+      const text = bytes ? new TextDecoder().decode(bytes) : ""
+      errBody = text
+      if (text) errBody = JSON.parse(text)
     } catch {
-      errBody = await res.text().catch(() => "")
+      // Preserve the HTTP status if the error body is malformed or oversized.
     }
     const err: any = new Error(`Request failed with status ${res.status}`)
     err.response = { status: res.status, data: errBody, headers }
     throw err
   }
 
-  let data: T
-  if (responseType === "arraybuffer") {
-    data = (await res.arrayBuffer()) as unknown as T
-  } else if (responseType === "text") {
-    data = (await res.text()) as unknown as T
-  } else {
-    const text = await res.text()
-    try {
-      data = JSON.parse(text)
-    } catch {
-      data = text as unknown as T
-    }
+  const limit = Number.isSafeInteger(maxResponseBytes) && maxResponseBytes > 0
+    ? maxResponseBytes : DEFAULT_RESPONSE_LIMIT
+  const bytes = res.body ? await streamToBuffer(res.body, limit) : new Uint8Array(0)
+  const text = responseType === "arraybuffer" ? "" : new TextDecoder().decode(bytes)
+  let data: unknown = responseType === "arraybuffer" ? bytes.buffer : text
+  if (responseType !== "arraybuffer" && responseType !== "text") {
+    try { data = JSON.parse(text) } catch {}
   }
-  return { data, status: res.status, headers }
+  return { data: data as T, status: res.status, headers }
 }
 
 export async function get<T = any>(
@@ -100,13 +105,11 @@ export async function get<T = any>(
   config?: FetchConfig,
 ): Promise<HttpResponse<T>> {
   const finalUrl = buildUrl(url, config?.params)
-  const res = await fetchWithTimeout(
+  return fetchBuffered<T>(
     finalUrl,
     { method: "GET", headers: config?.headers },
-    config?.timeout ?? DEFAULT_TIMEOUT,
-    config?.signal,
+    config,
   )
-  return parseResponse<T>(res, config?.responseType)
 }
 
 export async function post<T = any>(
@@ -119,13 +122,11 @@ export async function post<T = any>(
     ...(config?.headers ?? {}),
   }
   const body = typeof data === "string" ? data : JSON.stringify(data)
-  const res = await fetchWithTimeout(
+  return fetchBuffered<T>(
     url,
     { method: "POST", headers, body },
-    config?.timeout ?? DEFAULT_TIMEOUT,
-    config?.signal,
+    config,
   )
-  return parseResponse<T>(res, config?.responseType)
 }
 
 export async function request<T = any>(config: {
@@ -135,6 +136,7 @@ export async function request<T = any>(config: {
   headers?: Record<string, string>
   params?: Record<string, string>
   timeout?: number
+  maxResponseBytes?: number
   responseType?: string
   /** F-059: caller-supplied cancellation signal (merged with the timeout) */
   signal?: AbortSignal
@@ -150,13 +152,11 @@ export async function request<T = any>(config: {
       if (!headers["Content-Type"]) headers["Content-Type"] = "application/json"
     }
   }
-  const res = await fetchWithTimeout(
+  return fetchBuffered<T>(
     finalUrl,
     { method: config.method.toUpperCase(), headers, body },
-    config.timeout ?? DEFAULT_TIMEOUT,
-    config.signal,
+    config,
   )
-  return parseResponse<T>(res, config.responseType)
 }
 
 /** Thin axios-compat shim for `axios({ url, method, ... })` call style */
@@ -437,66 +437,131 @@ export function assertSafeUrl(
   }
 }
 
-/**
- * A-27：在静态校验之外再做一次 DNS 解析，拒绝解析到内网/元数据地址的域名。
- *
- * 仅 Node 运行时可用（Workers/ESA 无 dns 模块）；解析与 fetch 之间仍有
- * TOCTOU 窗口，但能挡住「公网域名解析到 127.0.0.1 / 169.254.169.254」这类
- * 常见 SSRF 手法。
- */
+interface CheckedAddress {
+  address: string
+  family: number
+}
+
+function normalizedHostname(hostname: string) {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "")
+}
+
+async function resolveSafeAddresses(host: string, context: string): Promise<CheckedAddress[]> {
+  const nodeDns = "node:dns/promises"
+  const { default: dns } = (await import(nodeDns)) as {
+    default: typeof import("node:dns/promises")
+  }
+  let addresses: CheckedAddress[]
+  try {
+    addresses = await dns.lookup(host, { all: true })
+  } catch {
+    throw new Error(`${context} blocked: DNS resolution failed for ${host}`)
+  }
+  if (!addresses.length) throw new Error(`${context} blocked: no DNS records for ${host}`)
+  for (const { address, family } of addresses) {
+    const literal = family === 6 ? `http://[${address}]/` : `http://${address}/`
+    if (!isSafeUrl(literal)) {
+      throw new Error(`${context} blocked: hostname ${host} resolves to a restricted address`)
+    }
+  }
+  return addresses
+}
+
+async function addressesForUrl(
+  raw: string,
+  context: string,
+  allowHosts?: ReadonlySet<string> | string[],
+): Promise<{ host: string; addresses: CheckedAddress[] } | null> {
+  assertSafeUrl(raw, context, allowHosts)
+  if (typeof process === "undefined" || process.release?.name !== "node") return null
+  const host = normalizedHostname(new URL(raw).hostname)
+  // Literal addresses require no DNS lookup. Administrators may explicitly trust
+  // the entire destination hostname for local services.
+  if (host.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+      (allowHosts && new Set(allowHosts).has(host))) return null
+  return { host, addresses: await resolveSafeAddresses(host, context) }
+}
+
 export async function assertSafeUrlWithDns(
-  urlStr: string,
+  url: string,
   context = "Request",
   allowHosts?: ReadonlySet<string> | string[],
 ): Promise<void> {
-  assertSafeUrl(urlStr, context, allowHosts)
-  if (
-    typeof process === "undefined" ||
-    process.release?.name !== "node"
-  ) {
-    return
-  }
-  let host = ""
+  await addressesForUrl(url, context, allowHosts)
+}
+
+/** Fetch one checked hop, with the validated DNS answer pinned to Node's socket. */
+export async function fetchWithAddressPolicy(
+  url: string | URL,
+  init: RequestInit = {},
+  context = "Request",
+  allowHosts?: ReadonlySet<string> | string[],
+): Promise<Response> {
+  const raw = String(url)
+  const checked = await addressesForUrl(raw, context, allowHosts)
+  const options: RequestInit = { ...init, redirect: "manual" }
+  if (!checked) return fetch(raw, options)
+
+  // Dynamic package lookup keeps Node's transport out of Worker/ESA bundles.
+  const nodeTransport = "undici"
+  const { Agent } = (await import(nodeTransport)) as typeof import("undici")
+  const agent = new Agent({
+    connect: {
+      lookup(hostname, lookupOptions, callback) {
+        const family = lookupOptions.family
+        const candidates = checked.addresses.filter((record) => !family || record.family === family)
+        if (normalizedHostname(hostname) !== checked.host || candidates.length === 0) {
+          callback(new Error(`${context} blocked: connection hostname did not match DNS check`), "", 0)
+        } else if (lookupOptions.all) {
+          callback(null, candidates)
+        } else {
+          callback(null, candidates[0].address, candidates[0].family)
+        }
+      },
+    },
+  })
+
   try {
-    host = new URL(urlStr).hostname
-      .toLowerCase()
-      .replace(/^\[/, "")
-      .replace(/\]$/, "")
-      .replace(/\.+$/, "")
-  } catch {
-    return
+    const response = await fetch(raw, { ...options, dispatcher: agent } as RequestInit)
+    // Stop accepting new requests. close() also waits for the current body.
+    void agent.close().catch(() => {})
+    return response
+  } catch (error) {
+    void agent.destroy().catch(() => {})
+    throw error
   }
-  if (!host) return
-  // IP 字面量已由 isSafeUrl 覆盖；白名单主机由管理员显式信任。
-  if (
-    host.includes(":") ||
-    /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
-    (allowHosts && new Set(allowHosts).has(host))
-  ) {
-    return
-  }
-  try {
-    const dns = await import("node:dns/promises")
-    const records = await dns.lookup(host, { all: true })
-    if (!records.length) {
-      throw new Error("no DNS records")
-    }
-    for (const rec of records) {
-      const literal =
-        rec.family === 6 ? `http://[${rec.address}]/` : `http://${rec.address}/`
-      if (!isSafeUrl(literal)) {
-        throw new Error(
-          `${context} blocked: hostname ${host} resolves to restricted address ${rec.address}`,
-        )
+}
+
+const REDIRECT_SAFE_HEADERS = new Set([
+  "range", "user-agent", "accept", "accept-language", "accept-encoding",
+])
+
+/** Follow checked redirects for an upstream download, dropping private headers across origins. */
+export async function fetchCheckedDownload(
+  url: string,
+  init: RequestInit,
+  context: string,
+  allowHosts?: ReadonlySet<string> | string[],
+  authorizeTarget?: (url: URL) => void,
+): Promise<Response> {
+  let current = new URL(url)
+  const headers = new Headers(init.headers)
+  for (let hop = 0; hop < 5; hop++) {
+    authorizeTarget?.(current)
+    const res = await fetchWithAddressPolicy(current, { ...init, headers }, context, allowHosts)
+    const location = res.headers.get("location")
+    if (res.status < 300 || res.status >= 400 || !location) return res
+
+    await res.body?.cancel().catch(() => {})
+    const next = new URL(location, current)
+    if (next.origin !== current.origin) {
+      for (const name of Array.from(headers.keys())) {
+        if (!REDIRECT_SAFE_HEADERS.has(name)) headers.delete(name)
       }
     }
-  } catch (err: any) {
-    if (String(err?.message || err).includes("blocked")) throw err
-    // 解析失败时 fail-closed：无法证明目标安全就不发起请求。
-    throw new Error(
-      `${context} blocked: DNS resolution failed for ${host} (${err?.message || err})`,
-    )
+    current = next
   }
+  throw new Error(`${context} blocked: too many redirects`)
 }
 
 /**

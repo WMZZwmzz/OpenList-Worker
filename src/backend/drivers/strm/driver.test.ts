@@ -35,6 +35,13 @@ test("F-472：未开启 withSign 时链接保持原样（无 sign）", async () 
   assert.equal(link, "https://site.example.com/d/remote/movie/a.mp4")
 })
 
+test("STRM cannot issue a download signature outside the request user's root", async () => {
+  const driver: any = new StrmDriver({ paths: "x:/remote", withSign: true })
+  await assert.rejects(driver.getLink("/remote/movie/a.mp4", {
+    user: { id: 20, role: 0, base_path: "/tenant" },
+  }), /Permission denied/)
+})
+
 test("F-472：encodePath 与 withSign 并存（签名针对解码后的虚拟路径）", async () => {
   const driver: any = new StrmDriver({
     paths: "x:/remote",

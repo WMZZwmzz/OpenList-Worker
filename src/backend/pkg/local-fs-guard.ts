@@ -41,56 +41,31 @@ export function isInsideRoot(root: string, target: string): boolean {
   return t.startsWith(r === "/" ? "/" : r + "/")
 }
 
-/**
- * 对可能尚不存在的路径取「尽可能真实的」真实路径：
- * 逐级向上找第一个存在的祖先做 realpath，再把不存在的尾部拼回去。
- */
-async function realpathBestEffort(target: string): Promise<string> {
-  let current = target
-  const missing: string[] = []
-  for (;;) {
-    try {
-      const real = await fsp.realpath(current)
-      return missing.length ? pathMod.join(real, ...missing.reverse()) : real
-    } catch {
-      const parent = pathMod.dirname(current)
-      if (parent === current) return target
-      missing.push(pathMod.basename(current))
-      current = parent
-    }
-  }
-}
-
-/**
- * 断言 physicalPath 解析软链后仍在 rootFolder 之内。
- *
- * @param rootFolder 存储配置里的 root_folder_path；为空或 "/" 表示「无限制」
- *                   （与 resolvePath 对 root 的语义保持一致）
- * @throws Error 越界时抛出
- */
+/** Reject symlinks and junctions below the administrator-selected mount root. */
 export async function assertLocalPathInsideRoot(
   physicalPath: string,
   rootFolder?: string | null,
 ): Promise<void> {
   if (!physicalPath) return
   const root = typeof rootFolder === "string" ? rootFolder.trim() : ""
-  if (!root || root === "/" || root === "\\") return // 无限制，无从校验
-
   await load()
-  const absRoot = pathMod.resolve(root)
   const absTarget = pathMod.resolve(physicalPath)
-
-  let realRoot = absRoot
-  try {
-    realRoot = await fsp.realpath(absRoot)
-  } catch {
-    // 根目录本身不存在（尚未创建）：按字面路径比较即可
+  const absRoot = !root || root === "/" || root === "\\"
+    ? pathMod.parse(absTarget).root
+    : pathMod.resolve(root)
+  if (!isInsideRoot(absRoot, absTarget)) {
+    throw new Error("path traversal blocked: path escapes storage root")
   }
-  const realTarget = await realpathBestEffort(absTarget)
-
-  if (!isInsideRoot(realRoot, realTarget)) {
-    throw new Error(
-      "path traversal blocked: symbolic link escapes storage root",
-    )
+  let current = absRoot
+  for (const component of pathMod.relative(absRoot, absTarget).split(pathMod.sep).filter(Boolean)) {
+    current = pathMod.join(current, component)
+    try {
+      if ((await fsp.lstat(current)).isSymbolicLink()) {
+        throw new Error("path traversal blocked: symbolic link below storage root")
+      }
+    } catch (error: any) {
+      if (error?.code === "ENOENT") return
+      throw error
+    }
   }
 }

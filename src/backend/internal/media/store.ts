@@ -23,6 +23,7 @@ import {
   readPersistedSecretStrict,
   writePersistedSecret,
 } from "../model/store/json"
+import { passwordStampOf } from "../../pkg/password"
 import {
   DEFAULT_CONFIG,
   emptyMediaDb,
@@ -42,6 +43,28 @@ const META_KEY = "openlist_media_db_v1"
 const ITEMS_PREFIX = "openlist_media_items_v1:"
 const USERDATA_PREFIX = "openlist_media_ud_v1:"
 const THUMB_PREFIX = "openlist_media_thumb_v1:"
+
+const mediaRevocationKey = (digest: string) => `openlist_media_revoked_${digest}`
+
+export async function revokeMediaCredential(env: any, digest: string): Promise<void> {
+  if (!/^[a-f0-9]{64}$/.test(digest) ||
+      !(await writePersistedSecret(env, mediaRevocationKey(digest), "1"))) {
+    throw new Error("Unable to persist media credential revocation")
+  }
+}
+
+export async function isMediaCredentialActive(env: any, digest: string): Promise<boolean> {
+  if (!/^[a-f0-9]{64}$/.test(digest)) return false
+  try {
+    return (await readPersistedSecretStrict(env, mediaRevocationKey(digest))) === null
+  } catch {
+    return false
+  }
+}
+
+export function mediaAccountStamp(user: any): string {
+  return JSON.stringify([passwordStampOf(user), Number(user.token_epoch || 0)])
+}
 
 /** 内存缓存 TTL：缩短跨 isolate 的陈旧窗口（写操作会立即刷新本地缓存） */
 const CACHE_TTL_MS = 5_000
@@ -355,8 +378,8 @@ async function mergeMetaForCommit(
       // 其余集合逐项合并，而不是整份快照覆盖
       configs: mergeRecords(local.configs, persisted.configs, "media_type"),
       scan_paths: mergeRecords(local.scan_paths, persisted.scan_paths, "id"),
-      app_keys: mergeRecords(local.app_keys, persisted.app_keys, "id"),
-      devices: mergeRecords(local.devices, persisted.devices, "id"),
+      app_keys: mergeRecords(local.app_keys, persisted.app_keys, "secret", "revoked_at"),
+      emby_devices: mergeRecords(local.emby_devices, persisted.emby_devices, "token", "revoked_at"),
       playlists: mergeRecords(local.playlists, persisted.playlists, "id"),
     }
   } catch {

@@ -1,59 +1,110 @@
 import assert from "node:assert/strict"
+import { DatabaseSync, type SQLInputValue } from "node:sqlite"
 import test from "node:test"
 import {
   __resetDbCacheForTest,
+  getDb,
   readPersistedSecret,
-  writePersistedSecret,
+  saveDb,
 } from "../internal/model/db"
+import { d1Driver } from "../internal/model/store/driver/d1"
+import {
+  INITIALIZATION_CLAIM_KEY,
+  InitializationInProgressError,
+  withInitializationClaim,
+} from "../internal/model/store/security-record"
 import { consumeChallenge, issueChallenge } from "./webauthn"
 
-// 与 webauthn.ts 的 CHALLENGE_PREFIX 保持一致（该常量未导出）。
 const CHALLENGE_PREFIX = "openlist_wa_chal_"
+const session = { challenge: "f036-challenge-value", userVerification: "preferred" }
 
-const sessionOf = () => ({
-  challenge: "f036-challenge-value",
-  userVerification: "preferred",
+function d1Binding(sqlite: DatabaseSync) {
+  return {
+    prepare(sql: string) {
+      const statement = sqlite.prepare(sql)
+      const bind = (...args: SQLInputValue[]) => ({
+        run: async () => statement.run(...args),
+        first: async () => statement.get(...args) ?? null,
+        all: async () => ({ results: statement.all(...args) }),
+      })
+      return { ...bind(), bind }
+    },
+  }
+}
+
+test("WebAuthn stores one challenge and removes it during consumption", async () => {
+  __resetDbCacheForTest()
+  const c = { env: {} }
+  const id = await issueChallenge(c, session)
+  assert.ok(await readPersistedSecret(c.env, CHALLENGE_PREFIX + id))
+  assert.equal((await consumeChallenge(c, id))?.challenge, session.challenge)
+  assert.equal(await consumeChallenge(c, id), null)
+  assert.equal(await readPersistedSecret(c.env, CHALLENGE_PREFIX + id), null)
 })
 
-/**
- * F-036 回归：WebAuthn 挑战是双写的（进程内 localChallenges + 持久化后端），
- * 历史实现的「单次消费」是双写单删——本地命中只删本地、命中持久化只清持久化，
- * 同一挑战最多可被消费两次（一份 assertion 换两枚 JWT）。消费必须把两份都清掉。
- */
-test("F-036: 本地命中消费时必须同时作废持久化副本", async () => {
-  __resetDbCacheForTest()
-  const c: any = { env: {} }
-  const id = await issueChallenge(c, sessionOf())
-
-  const first = await consumeChallenge(c, id)
-  assert.ok(first, "第一次消费应取到会话数据")
-  assert.equal(first!.challenge, "f036-challenge-value")
-
-  // 历史缺陷：本地命中只删本地，持久化副本仍在 —— 第二次消费还能取到数据
-  const second = await consumeChallenge(c, id)
-  assert.equal(second, null, "第二次消费必须失败（挑战单次使用）")
-
-  const persisted = await readPersistedSecret(c.env, CHALLENGE_PREFIX + id)
-  assert.equal(persisted, null, "持久化副本必须一并作废")
+test("concurrent WebAuthn consumers share one atomic SQLite record", async (t) => {
+  const sqlite = new DatabaseSync(":memory:")
+  t.after(() => sqlite.close())
+  const issuer = { env: { SECURITY_DB: d1Binding(sqlite) } }
+  const consumer = { env: { SECURITY_DB: d1Binding(sqlite) } }
+  const id = await issueChallenge(issuer, session)
+  const results = await Promise.all([
+    consumeChallenge(issuer, id),
+    consumeChallenge(consumer, id),
+  ])
+  assert.deepEqual(results.flatMap((record) => record ? [record.challenge] : []), [session.challenge])
+  assert.equal(await consumeChallenge(consumer, id), null)
 })
 
-test("F-036: 走持久化路径消费时也只允许消费一次", async () => {
-  __resetDbCacheForTest()
-  const c: any = { env: {} }
-  // 模拟另一实例签发的挑战：本进程 localChallenges 没有副本，只能走持久化路径
-  const id = "f036-persisted-only-id"
-  await writePersistedSecret(
-    c.env,
-    CHALLENGE_PREFIX + id,
-    JSON.stringify({ ...sessionOf(), exp: Date.now() + 60_000 }),
+test("issuing a challenge prunes expired SQLite challenges while preserving live records", async (t) => {
+  const sqlite = new DatabaseSync(":memory:")
+  t.after(() => sqlite.close())
+  const binding = d1Binding(sqlite)
+  const env = { DB: binding }
+  const expired = CHALLENGE_PREFIX + "expired"
+  const live = CHALLENGE_PREFIX + "live"
+  const unrelated = "openlist_other_record"
+  const old = JSON.stringify({ ...session, exp: Date.now() - 1_000 })
+  await d1Driver.put(expired, old, env)
+  await d1Driver.put(unrelated, old, env)
+  await d1Driver.put(live, JSON.stringify({ ...session, exp: Date.now() + 60_000 }), env)
+  const id = await issueChallenge({ env: { SECURITY_DB: binding } }, session)
+  assert.equal(await d1Driver.get(expired, env), null)
+  assert.equal(await d1Driver.get(unrelated, env), old)
+  assert.ok(await d1Driver.get(live, env))
+  assert.ok(await d1Driver.get(CHALLENGE_PREFIX + id, env))
+})
+
+test("the shared database rejects a competing initialization claim", async (t) => {
+  const sqlite = new DatabaseSync(":memory:")
+  t.after(() => sqlite.close())
+  const first = { DB: d1Binding(sqlite) }
+  const second = { SECURITY_DB: d1Binding(sqlite) }
+  assert.equal(await d1Driver.compareAndSet!(INITIALIZATION_CLAIM_KEY, null, "first", first), true)
+  await assert.rejects(
+    withInitializationClaim(second, async () => assert.fail("competing claim was accepted")),
+    InitializationInProgressError,
   )
+  assert.equal(await d1Driver.compareAndSet!(INITIALIZATION_CLAIM_KEY, "first", null, first), true)
+  assert.equal(await withInitializationClaim(second, async () => "initialized"), "initialized")
+  assert.equal(await d1Driver.get(INITIALIZATION_CLAIM_KEY, first), null)
+})
 
-  const first = await consumeChallenge(c, id)
-  assert.ok(first, "持久化副本应能取到会话数据")
-
-  // 消费即作废：无论后续校验是否通过，同一挑战不能再换一枚 JWT
-  const second = await consumeChallenge(c, id)
-  assert.equal(second, null, "持久化路径消费后必须作废")
-  const persisted = await readPersistedSecret(c.env, CHALLENGE_PREFIX + id)
-  assert.equal(persisted, null, "持久化副本必须被清空")
+test("D1 map commits reject stale configuration and keep unsaved edits out of the cache", async (t) => {
+  __resetDbCacheForTest()
+  const sqlite = new DatabaseSync(":memory:")
+  t.after(() => {
+    __resetDbCacheForTest()
+    sqlite.close()
+  })
+  const env = { DB: d1Binding(sqlite), DB_DRIVER: "d1", DB_FORMAT: "map", DB_CIPHER: "none" }
+  const first = await getDb(env)
+  const second = await getDb(env)
+  assert.notEqual(first, second)
+  first.settings.find((setting: any) => setting.key === "site_title").value = "First commit"
+  second.settings.find((setting: any) => setting.key === "site_title").value = "Stale commit"
+  assert.equal(await saveDb(first, env), true)
+  await assert.rejects(saveDb(second, env, { force: true }), /changed concurrently/)
+  const persisted = await getDb(env)
+  assert.equal(persisted.settings.find((setting: any) => setting.key === "site_title").value, "First commit")
 })

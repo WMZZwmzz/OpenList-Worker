@@ -11,7 +11,7 @@ import {
   calcFileType,
 } from "../../internal/driver/base"
 import { sortFileItems } from "../../internal/driver/sort"
-import { assertSafeUrl, safeRedirectUrl } from "../../pkg/http"
+import { fetchCheckedDownload } from "../../pkg/http"
 import { UrlTreeAddition, UrlTreeNode } from "./types"
 
 // ---- 树构建 ----
@@ -226,25 +226,9 @@ function getNodeByPath(root: UrlTreeNode, path: string): UrlTreeNode | null {
 
 async function getSizeFromUrl(url: string): Promise<number> {
   try {
-    assertSafeUrl(url, "UrlTree head_size")
-    // redirect:follow 会绕过 assertSafeUrl（只校验初始 URL），
-    // 必须手动跟随并用 safeRedirectUrl 校验每一跳目标。
-    let current = url
-    for (let hop = 0; hop < 5; hop++) {
-      const res = await fetch(current, { method: "HEAD", redirect: "manual" })
-      if (res.status >= 300 && res.status < 400) {
-        const location = res.headers.get("Location")
-        if (!location) return 0
-        const next = safeRedirectUrl(location, current)
-        if (!next) return 0
-        current = next
-        continue
-      }
-      if (!res.ok) return 0
-      const len = parseInt(res.headers.get("Content-Length") || "0", 10)
-      return Number.isFinite(len) ? len : 0
-    }
-    return 0
+    const res = await fetchCheckedDownload(url, { method: "HEAD", signal: AbortSignal.timeout(10_000) }, "UrlTree head_size")
+    const len = parseInt(res.headers.get("Content-Length") || "0", 10)
+    return res.ok && Number.isFinite(len) ? len : 0
   } catch {
     return 0
   }
@@ -429,6 +413,11 @@ export class UrlTreeDriver implements StorageDriver {
     // put 的内容应是一行 URL 定义（name:url）
     // Uint8Array 没有 toString(encoding)，统一用 TextDecoder（ESA 无全局 Buffer）
     const line = new TextDecoder().decode(content).trim()
+    if (/[\x00-\x1f\x7f]/.test(line)) throw new Error("[UrlTree] Expected one URL")
+    const url = new URL(line)
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) {
+      throw new Error("[UrlTree] Expected an HTTP or HTTPS URL")
+    }
     const parent = getNodeByPath(
       this.root,
       "/" + splitPath(physicalPath).slice(1, -1).join("/"),
@@ -441,8 +430,14 @@ export class UrlTreeDriver implements StorageDriver {
     if (existing && !existing.url) {
       throw new Error(`[UrlTree] cannot overwrite directory: ${physicalPath}`)
     }
-    const node = parseFileLine(`${name}:${line}`)
-    node.level = parent.level + 1
+    const node: UrlTreeNode = {
+      name,
+      url: url.href,
+      level: parent.level + 1,
+      modified: 0,
+      size: 0,
+      children: [],
+    }
     if (this.addition.head_size) {
       node.size = await getSizeFromUrl(node.url)
     }

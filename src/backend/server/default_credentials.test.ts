@@ -11,7 +11,7 @@ import { getOrInitUsers, verifyUserPassword, hashPasswordSHA256 } from "./auth"
 import { isHex64, isPbkdf2PasswordFormat } from "../pkg/password"
 import { userRouter } from "./user"
 
-const env: any = {}
+const env: any = { DB_CIPHER: "none" }
 const ADMIN_TOKEN = "ADMIN_STATIC_TOKEN"
 
 // 每个用例独立运行：重置模块级 db 缓存 + 注入一次性内存 store 后端，

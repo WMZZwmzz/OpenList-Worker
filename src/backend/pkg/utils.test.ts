@@ -62,7 +62,7 @@ const adminAuth = await (async () => {
       },
     }
     db.__setStoreBackendLoaderForTest(async () => backend)
-    return { JWT_SECRET: SECRET, DB_DRIVER: `admin-auth-${Math.random()}` }
+    return { JWT_SECRET: SECRET }
   }
 
   const app = new Hono()

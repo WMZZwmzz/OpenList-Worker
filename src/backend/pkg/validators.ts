@@ -151,7 +151,7 @@ export function validate<T>(
     return { success: true, data: parsed }
   } catch (err) {
     if (err instanceof z.ZodError) {
-      const firstError = err.errors[0]
+      const firstError = err.issues[0]
       const message = firstError ? `${firstError.path.join(".")}: ${firstError.message}` : "Validation failed"
       return { success: false, error: message }
     }

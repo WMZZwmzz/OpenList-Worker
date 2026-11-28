@@ -21,12 +21,15 @@ function getMysqlConfig(env: any): any | null {
 
   const host = e?.MYSQL_HOST
   if (!host) return null
+  const local = ["localhost", "127.0.0.1", "::1"].includes(String(host).toLowerCase())
+  const ca = typeof e?.MYSQL_SSL_CA === "string" ? e.MYSQL_SSL_CA : ""
   return {
     host,
     port: Number(e?.MYSQL_PORT || 3306),
     user: e?.MYSQL_USER || "",
     password: e?.MYSQL_PASS || "",
     database: e?.MYSQL_NAME || "",
+    ...(!local || ca ? { ssl: { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2", ...(ca ? { ca } : {}) } } : {}),
   }
 }
 
@@ -136,6 +139,26 @@ export const mysqlDriver: Driver = {
 
     await ensureSchema(pool, env)
     await pool.query("DELETE FROM `kv` WHERE `key` = ?", [key])
+  },
+
+  async compareAndSet(key, expected, value, env) {
+    if (expected === null && value === null) return (await mysqlDriver.get(key, env)) === null
+    const pool = await getPool(env)
+    if (!pool) throw new Error("MySQL pool not available")
+    await ensureSchema(pool, env)
+    if (expected === null) {
+      try {
+        await pool.execute("INSERT INTO `kv` (`key`, `value`) VALUES (?, ?)", [key, value])
+        return true
+      } catch (err: any) {
+        if (err?.code === "ER_DUP_ENTRY") return false
+        throw err
+      }
+    }
+    const [result] = value === null
+      ? await pool.execute("DELETE FROM `kv` WHERE `key` = ? AND BINARY `value` = BINARY ?", [key, expected])
+      : await pool.execute("UPDATE `kv` SET `value` = ? WHERE `key` = ? AND BINARY `value` = BINARY ?", [value, key, expected])
+    return result.affectedRows === 1
   },
 
   async list(prefix: string, env?: any): Promise<string[]> {

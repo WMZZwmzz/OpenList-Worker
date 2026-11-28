@@ -14,10 +14,15 @@
 import { Hono } from "hono"
 
 import { getDb } from "../internal/model/db"
-import { twoStepHash } from "../pkg/password"
+import { passwordStampOf } from "../pkg/password"
+import { verifyUserPassword } from "./auth"
 import { md5 as md5Hex } from "../pkg/crypto"
 import { encodeDownloadPath } from "../pkg/path"
-import { getSignPolicy, signDownloadPath } from "../pkg/sign"
+import {
+  DEFAULT_DOWNLOAD_LINK_TTL,
+  getSignExpiresIn,
+  signDownloadPath,
+} from "../pkg/sign"
 import { isAdmin } from "../pkg/permission"
 import {
   EMBY_VERSION,
@@ -26,6 +31,7 @@ import {
   mediaProtocolEnabled,
   settingBool,
   type EmbyDevice,
+  type MediaAppKey,
   type EpisodeInfo,
   type MediaDb,
   type MediaItem,
@@ -41,14 +47,26 @@ import {
   getPlaylist,
   getSettingsMap,
   isTypeEnabled,
+  isMediaCredentialActive,
   listPlaylists,
+  mediaAccountStamp,
   playlistItems,
   replacePlaylistItems,
+  revokeMediaCredential,
   saveMediaDb,
   savePlayQueue,
   updatePlaylist,
 } from "../internal/media/store"
 import { mediaHelpers } from "./media"
+import { readRequestBodyWithinLimit } from "../pkg/upload-limit"
+
+async function limitProtocolBody(c: any, next: () => Promise<void>) {
+  if (!c.req.raw.body) return next()
+  const body = await readRequestBodyWithinLimit(c, 256 * 1024)
+  if (!body.ok) return c.text("Request body too large", 413)
+  c.req.bodyCache.arrayBuffer = Promise.resolve(body.buffer.buffer)
+  await next()
+}
 
 const originOf = (c: any) => new URL(c.req.url).origin
 const b64url = (value: string) => {
@@ -893,6 +911,7 @@ embyRouter.use("*", async (c, next) => {
   if (!mediaProtocolEnabled(settings, "media_emby_enabled")) return c.notFound()
   await next()
 })
+embyRouter.use("*", limitProtocolBody)
 
 // ---- 公共端点（无需 token） ----
 
@@ -1010,9 +1029,19 @@ async function findAppKeyByPlain(env: any, plain: string, db: MediaDb) {
   const ctx = { env }
   for (const row of db.app_keys.filter((k) => k.prefix === prefix)) {
     const stored = await mediaHelpers.appKeyPlainOf(ctx, row)
-    if (stored && safeEqualStr(stored, key)) return row
+    if (stored && safeEqualStr(stored, key)) {
+      const digest = await mediaHelpers.sha256Hex(key)
+      return (await isMediaCredentialActive(env, digest)) ? { ...row, secret: digest } : null
+    }
   }
   return null
+}
+
+function acceptsAppKey(user: any, key: MediaAppKey): boolean {
+  if (!user || user.disabled || user.username === "guest" || key.revoked_at) return false
+  if (key.account_stamp !== undefined) return key.account_stamp === mediaAccountStamp(user)
+  const changed = Date.parse(passwordStampOf(user))
+  return !Number.isFinite(changed) || Date.parse(key.created_at) >= changed
 }
 
 /**
@@ -1055,9 +1084,11 @@ async function tokenUser(env: any, token: string) {
   const db = await getMediaDb(env)
   const hash = await mediaHelpers.sha256Hex(token)
   const device = db.emby_devices.find((d) => d.token === hash)
-  if (device) {
+  if (device && !device.revoked_at && Date.parse(device.expires_at || "") > Date.now()) {
     const user = await userFromDb(env, device.user_id)
-    if (user && !user.disabled) {
+    if (user && !user.disabled && device.account_stamp === mediaAccountStamp(user) &&
+        await isMediaCredentialActive(env, hash) &&
+        (!device.app_key_digest || await isMediaCredentialActive(env, device.app_key_digest))) {
       device.last_seen_at = new Date().toISOString()
       return user
     }
@@ -1065,7 +1096,7 @@ async function tokenUser(env: any, token: string) {
   const key = await findAppKeyByPlain(env, token, db)
   if (key) {
     const user = await userFromDb(env, key.user_id)
-    if (user && !user.disabled && user.username !== "guest") {
+    if (acceptsAppKey(user, key)) {
       key.last_used_at = new Date().toISOString()
       return user
     }
@@ -1128,21 +1159,16 @@ async function authenticate(c: any, username: string, pw: string) {
   if (pw.startsWith("olmp_")) {
     const mediaDb = await getMediaDb(c.env)
     const key = await findAppKeyByPlain(c.env, pw, mediaDb)
-    if (key) {
-      const owner = await userFromDb(c.env, key.user_id)
-      if (owner && owner.id === user.id) {
-        key.last_used_at = new Date().toISOString()
-        return user
-      }
+    if (key && key.user_id === user.id && acceptsAppKey(user, key)) {
+      return { user, key }
     }
     return null
   }
-  if (!user.password || !user.salt) return null
-  const hash = await twoStepHash(pw, user.salt)
-  return hash === user.password ? user : null
+  if (user.otp_secret || !(await verifyUserPassword(user, pw))) return null
+  return { user, key: null }
 }
 
-async function issueToken(c: any, user: any) {
+async function issueToken(c: any, user: any, key: MediaAppKey | null) {
   const db = await getMediaDb(c.env)
   const token = mediaHelpers.randomToken("emb_")
   const header = parseAuthHeader(c.req.header("X-Emby-Authorization") || "")
@@ -1156,7 +1182,10 @@ async function issueToken(c: any, user: any) {
     token: await mediaHelpers.sha256Hex(token),
     last_seen_at: new Date().toISOString(),
     created_at: new Date().toISOString(),
-    app_key_id: 0,
+    app_key_id: key?.id || 0,
+    app_key_digest: key?.secret,
+    account_stamp: mediaAccountStamp(user),
+    expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
   }
   db.emby_devices.push(device)
   await saveMediaDb(c.env, db)
@@ -1168,15 +1197,15 @@ embyRouter.post("/Users/AuthenticateByName", async (c) => {
   if (await mediaHelpers.authLockedFor(c, username)) {
     return c.json({ Error: "Too many failed attempts" }, 429)
   }
-  const user = await authenticate(c, username, pw)
-  if (!user) {
+  const auth = await authenticate(c, username, pw)
+  if (!auth) {
     if (username || pw) await mediaHelpers.authFailed(c, username)
     return c.json({ Error: "Unauthorized" }, 401)
   }
   mediaHelpers.authSucceeded(c, username)
-  const token = await issueToken(c, user)
+  const token = await issueToken(c, auth.user, auth.key)
   return c.json({
-    User: userDto(user, c),
+    User: userDto(auth.user, c),
     AccessToken: token,
     ServerId: embyServerId(c),
   })
@@ -1204,15 +1233,15 @@ embyRouter.post("/Users/:id/Authenticate", async (c) => {
   if (await mediaHelpers.authLockedFor(c, user.username)) {
     return c.json({ Error: "Too many failed attempts" }, 429)
   }
-  const okUser = await authenticate(c, user.username, pw)
-  if (!okUser) {
+  const auth = await authenticate(c, user.username, pw)
+  if (!auth) {
     await mediaHelpers.authFailed(c, user.username)
     return c.json({ Error: "Unauthorized" }, 401)
   }
   mediaHelpers.authSucceeded(c, user.username)
-  const token = await issueToken(c, okUser)
+  const token = await issueToken(c, auth.user, auth.key)
   return c.json({
-    User: userDto(okUser, c),
+    User: userDto(auth.user, c),
     AccessToken: token,
     ServerId: embyServerId(c),
   })
@@ -1348,9 +1377,9 @@ async function serveCover(c: any, cover: string) {
     }
     return c.redirect(cover)
   }
-  return c.redirect(
-    `${origin}/d${encodeDownloadPath(cover)}?sign=${encodeURIComponent(await signDownloadPath(c, cover, 0))}`,
-  )
+  const expires = await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL)
+  const sign = await signDownloadPath(c, cover, expires)
+  return c.redirect(`${origin}/d${encodeDownloadPath(cover)}?sign=${encodeURIComponent(sign)}`)
 }
 
 // ---- 以下需要 token ----
@@ -1659,7 +1688,9 @@ const handleLyrics = async (c: any, idRaw: string) => {
   const id = origId(lib, idRaw)
   const numeric = id.match(/^so-(\d+)$/)
   const item = numeric ? findItem(lib.db, Number(numeric[1])) : undefined
-  if (!item?.lyrics) return c.body("", 200)
+  if (!item?.lyrics || !(await mediaHelpers.canAccessItem(c.env, user, item))) {
+    return c.body("", 200)
+  }
   c.header("Content-Type", "text/plain; charset=utf-8")
   return c.body(item.lyrics)
 }
@@ -1775,7 +1806,10 @@ const handlePlaybackInfo = async (c: any) => {
     idRaw = String(body.ItemId || "")
   }
   const target = await playTarget(c, idRaw)
-  if (!target) return c.json({ Error: "Not Found" }, 404)
+  const user = c.get("mediaUser")
+  if (!target || !(await mediaHelpers.pathReadable(c.env, user, target.rawPath))) {
+    return c.json({ Error: "Not Found" }, 404)
+  }
   const isAudio = target.item.media_type === "music"
   const kind = isAudio ? "Audio" : "Videos"
   const url = (() => {
@@ -2147,8 +2181,12 @@ embyRouter.post("/Sessions/Logout", async (c) => {
   if (token) {
     const db = await getMediaDb(c.env)
     const hash = await mediaHelpers.sha256Hex(token)
-    db.emby_devices = db.emby_devices.filter((d) => d.token !== hash)
-    await saveMediaDb(c.env, db)
+    const device = db.emby_devices.find((d) => d.token === hash && !d.revoked_at)
+    if (device) {
+      await revokeMediaCredential(c.env, hash)
+      device.revoked_at = new Date().toISOString()
+      await saveMediaDb(c.env, db)
+    }
   }
   return c.body(null, 204)
 })
@@ -2206,11 +2244,14 @@ async function stream(c: any, idRaw: string) {
   const user = (c as any).get("mediaUser")
   const target = await playTarget(c, idRaw)
   if (!target) return c.body(null, 404)
-  if (!target.item || !(await mediaHelpers.canAccessItem(c.env, user, target.item))) {
+  if (
+    !(await mediaHelpers.canAccessItem(c.env, user, target.item)) ||
+    !(await mediaHelpers.pathReadable(c.env, user, target.rawPath))
+  ) {
     return c.body(null, 404)
   }
-  const policy = await getSignPolicy(c)
-  const sign = await signDownloadPath(c, target.rawPath, policy.expiresIn)
+  const expires = await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL)
+  const sign = await signDownloadPath(c, target.rawPath, expires)
   return c.redirect(
     `${originOf(c)}/d${encodeDownloadPath(target.rawPath)}?sign=${encodeURIComponent(sign)}`,
   )
@@ -2227,7 +2268,9 @@ embyRouter.get("/Items/:id/Subtitles/:index/Stream.js", async (c) => {
   const id = origId(lib, c.req.param("id"))
   const numeric = id.match(/^so-(\d+)$/)
   const item = numeric ? findItem(lib.db, Number(numeric[1])) : undefined
-  if (!item?.lyrics) return c.body(null, 404)
+  if (!item?.lyrics || !(await mediaHelpers.canAccessItem(c.env, user, item))) {
+    return c.body(null, 404)
+  }
   const lrc = item.lyrics
   // 简单 LRC → SRT
   const lines: string[] = []
@@ -2398,7 +2441,7 @@ async function subAuth(c: any, p: Record<string, string>) {
     const row = await findAppKeyByPlain(c.env, apiKey, db)
     if (row) {
       const user = await userFromDb(c.env, row.user_id)
-      if (user && !user.disabled && user.username !== "guest") {
+      if (acceptsAppKey(user, row)) {
         row.last_used_at = new Date().toISOString()
         await mediaHelpers.authSucceeded(c, user.username)
         return user
@@ -2416,10 +2459,12 @@ async function subAuth(c: any, p: Record<string, string>) {
   const token = param(p, "t")
   if (salt && token) {
     for (const row of db.app_keys.filter((k) => k.user_id === user.id)) {
+      if (!acceptsAppKey(user, row)) continue
       const plain = await appKeyPlainFor(c, row)
       if (!plain) continue
       const expect = md5Hex(`${plain}${salt}`)
-      if (expect.toLowerCase() === token.toLowerCase()) {
+      if (safeEqualStr(expect.toLowerCase(), token.toLowerCase()) &&
+          await isMediaCredentialActive(c.env, await mediaHelpers.sha256Hex(plain))) {
         row.last_used_at = new Date().toISOString()
         await mediaHelpers.authSucceeded(c, user.username)
         return user
@@ -2446,9 +2491,7 @@ async function subAuth(c: any, p: Record<string, string>) {
       return null
     }
   }
-  if (!pw || !user.password) return null
-  const hash = await twoStepHash(pw, user.salt)
-  if (hash !== user.password) return null
+  if (user.otp_secret || !(await verifyUserPassword(user, pw))) return null
   await mediaHelpers.authSucceeded(c, user.username)
   return user
 }
@@ -2914,6 +2957,12 @@ const handleSubsonic = async (c: any, methodRaw: string) => {
       if (pl.user_id !== user.id && !pl.public && !isAdmin(user)) {
         return subError(c, 50, "not authorized")
       }
+      const visible = new Map(music.map((item) => [item.id, item]))
+      const entries = playlistItems(db, pl.id)
+        .flatMap(({ item_id }) => {
+          const item = visible.get(item_id)
+          return item ? [subSongDto(item)] : []
+        })
       return subRespond(c, {
         playlist: {
           id: String(pl.id),
@@ -2921,12 +2970,9 @@ const handleSubsonic = async (c: any, methodRaw: string) => {
           comment: pl.comment || undefined,
           owner: user.username,
           public: pl.public,
-          songCount: pl.item_count,
+          songCount: entries.length,
           created: pl.created_at,
-          entry: playlistItems(db, pl.id)
-            .map((it) => findItem(db, it.item_id))
-            .filter((i): i is MediaItem => !!i)
-            .map(subSongDto),
+          entry: entries,
         },
       })
     }
@@ -2939,6 +2985,7 @@ const handleSubsonic = async (c: any, methodRaw: string) => {
       if (playlistId) {
         const pl = getPlaylist(db, playlistId)
         if (!pl) return subError(c, 70, "Playlist not found")
+        if (pl.user_id !== user.id && !isAdmin(user)) return subError(c, 50, "not authorized")
         if (ids.length) replacePlaylistItems(db, playlistId, ids)
         await saveMediaDb(c.env, db)
         return subRespond(c, {})
@@ -3034,7 +3081,7 @@ const handleSubsonic = async (c: any, methodRaw: string) => {
     }
     case "getlyricsbysongid": {
       const id = Number(param(p, "id").replace(/^so-/, ""))
-      const item = findItem(db, id)
+      const item = music.find((song) => song.id === id)
       return subRespond(c, {
         lyricsList: item?.lyrics
           ? {
@@ -3114,8 +3161,8 @@ const handleSubsonic = async (c: any, methodRaw: string) => {
       }
       const settings = await getSettingsMap(c.env)
       const path = mediaHelpers.itemPath(item)
-      const policy = await getSignPolicy(c)
-      const sign = await signDownloadPath(c, path, policy.expiresIn)
+      const expires = await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL)
+      const sign = await signDownloadPath(c, path, expires)
       // media_subsonic_proxy_stream：不跟随 302 的客户端直接走 /p
       const useProxy = settingBool(settings, "media_subsonic_proxy_stream", false)
       const prefix = useProxy ? "/p" : "/d"
@@ -3142,6 +3189,8 @@ subsonicRouter.use("*", async (c, next) => {
   }
   await next()
 })
+
+subsonicRouter.use("*", limitProtocolBody)
 
 // 兼容 /@rest/ping 与 /@rest/rest/ping 两种接入方式
 subsonicRouter.all("/rest/:method", async (c) =>

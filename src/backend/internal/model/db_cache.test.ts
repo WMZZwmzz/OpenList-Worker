@@ -110,7 +110,7 @@ test("getDb: saveDb 后无参读取可观察到最新写入（写后读一致）
   const { backend, stats, getData } = createCountingBackend(SAMPLE)
   __setStoreBackendLoaderForTest(async () => backend)
 
-  const env = { DB_DRIVER: "counting" }
+  const env = { DB_DRIVER: "counting", DB_CIPHER: "none" }
   setEnvCtx(env)
 
   await getDb()
@@ -127,6 +127,17 @@ test("getDb: saveDb 后无参读取可观察到最新写入（写后读一致）
   assert.equal(stats.load, 1, "saveDb 应刷新缓存，避免再触发一次 load")
   assert.equal(after.settings[0].value, "Changed")
   assert.equal(getData().settings[0].value, "Changed")
+})
+
+test("saveDb will not persist plaintext when its encryption key is unavailable", async () => {
+  __resetDbCacheForTest()
+  const { backend, stats } = createCountingBackend(SAMPLE)
+  __setStoreBackendLoaderForTest(async () => backend)
+  const env = { DB_DRIVER: "counting", DB_CIPHER: "aes-256-gcm" }
+  await getDb(env)
+  const modified = { ...SAMPLE, users: [{ id: 1, password: "test-hash" }] }
+  await assert.rejects(saveDb(modified, env), /requires an available encryption key/)
+  assert.equal(stats.save, 0)
 })
 
 test("saveDb: sensitive fields use the low-CPU v2 envelope and remain readable", async () => {

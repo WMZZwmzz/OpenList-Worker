@@ -1,6 +1,13 @@
 import { Hono, type Context } from "hono"
 import { sign, verify } from "hono/jwt"
-import { getDb, saveDb } from "../internal/model/db"
+import {
+  copyDbSnapshot,
+  ensureEncryptionSecret,
+  getDb,
+  getDbLoadError,
+  isDbSealedReadUntrusted,
+  saveDb,
+} from "../internal/model/db"
 import {
   findUserByTokenPayload,
   bumpTokenEpoch,
@@ -9,6 +16,13 @@ import {
   jwtClaimsAcceptable,
 } from "../pkg/permission"
 import { clientIpFromContext } from "../pkg/client-ip"
+import {
+  InitializationInProgressError,
+  updateSecurityRecord,
+  withInitializationClaim,
+} from "../internal/model/store/security-record"
+import { allocateUserId } from "../internal/model/user-id"
+import { encodeKeyPart } from "../internal/model/store/keycodec"
 import {
   getJwtSecret,
   getUserFromContext,
@@ -20,6 +34,7 @@ import {
   generateTotpCode,
   generateBackupCodes,
   verifyTotpCode,
+  matchedTotpStep,
   buildOtpauthUrl,
   buildQrImageUrl,
 } from "../pkg/totp"
@@ -471,31 +486,39 @@ function generateJti(): string {
 }
 
 // Ensure admin user exists in DB KV space with a default password if unset
+function hasSupportedAdminPassword(admin: any): boolean {
+  const password = String(admin?.password || "").trim()
+  return isHex64(password) || isPbkdf2PasswordFormat(password)
+}
+
 export async function getOrInitUsers(envCtx: any) {
   const db = await getDb(envCtx)
-  if (!db.users || db.users.length === 0) {
-    const envPass =
-      (envCtx && envCtx.ADMIN_PASS) ||
-      (typeof process !== "undefined" ? process.env?.ADMIN_PASS : "") ||
-      ""
-    const guest = {
-      id: 2,
-      username: "guest",
-      password: "",
-      role: 1,
-      permission: 0,
-      base_path: "/",
-      // A-01：默认禁用 guest，匿名访问需管理员显式启用该账号。
-      // 与 defaultDb.users 保持一致（上游 issue #133 同步确认此行为）。
-      disabled: true,
-      sso_id: "",
-      allow_ldap: false,
-      pwd_update_at: new Date().toISOString(),
-    }
-    if (envPass) {
-      // 显式配置了 ADMIN_PASS：自动初始化 admin（保持兼容）
-      const admin: any = {
-        id: 1,
+  const envPass = envCtx?.ADMIN_PASS ||
+    (typeof process !== "undefined" ? process.env?.ADMIN_PASS : "")
+  const admin = db.users?.find((user: any) => user.role === 2)
+  if (!envPass || hasSupportedAdminPassword(admin) ||
+      getDbLoadError() || isDbSealedReadUntrusted()) {
+    return { db, users: db.users || [] }
+  }
+
+  try {
+    return await withInitializationClaim(envCtx, async (markPersisted) => {
+      const latest = copyDbSnapshot(await getDb(envCtx, { fresh: true }))
+      latest.users ??= []
+      const current = latest.users.find((user: any) => user.role === 2)
+      if (hasSupportedAdminPassword(current) || getDbLoadError() || isDbSealedReadUntrusted()) {
+        return { db: latest, users: latest.users }
+      }
+      if (!current && latest.users.some((user: any) => user.username === "admin")) {
+        throw new Error("Unable to initialize the administrator because the username is already in use")
+      }
+      if (!(await ensureEncryptionSecret(envCtx))) {
+        throw new Error("Unable to initialize the shared signing key")
+      }
+      const now = new Date().toISOString()
+      const account = current ?? {
+        id: latest.users.some((user: any) => Number(user.id) === 1)
+          ? await allocateUserId(latest, envCtx) : 1,
         username: "admin",
         password: "",
         role: 2,
@@ -504,77 +527,36 @@ export async function getOrInitUsers(envCtx: any) {
         disabled: false,
         sso_id: "",
         allow_ldap: false,
-        pwd_update_at: new Date().toISOString(),
+        pwd_update_at: now,
       }
-      await setUserPassword(admin, envPass)
-      // 自愈：数据库中完全没有用户时补回 admin/guest 占位用户。
-      //
-      // 注意：这里构建出的库在「尚无密码、也无其它实体」时会被 saveDb 的写前守卫
-      // 判定为空壳。只有在当前库可信（曾成功读取过真实配置）时才允许强制落盘，
-      // 否则宁可拒绝写入，也不要让「读取失败后的空库」被误当成已完成初始化。
-      db.users = [admin, guest]
-    } else {
-      // 未初始化：仅创建 guest，admin 由 Web 安装向导（POST /api/public/init/setup）创建
-      db.users = [guest]
-    }
-    // 新装默认要求登录（issue #133）：由上面的「guest 默认禁用」实现，
-    // 与 Go 版一致 —— Go 没有 allow_guest 设置项，只有 guest 账号的启用状态。
-    // 只有配置了 ADMIN_PASS（或已存在真实管理员）时，这份库才不是空壳，
-    // 才应该落盘。未配置时应等待 init/setup 完成初始化，而不是抢先写入一个
-    // 未初始化的占位库（会被 saveDb 的写前守卫拦截）。
-    const persisted = await saveDb(db, envCtx)
-    if (!persisted) {
-      console.warn(
-        "[Auth] getOrInitUsers: skipped persisting an uninitialized placeholder DB " +
-          "(expected until POST /api/public/init/setup completes).",
-      )
-    }
-  } else {
-    const adminUser = db.users.find((u: any) => u.role === 2)
-    // FIX(F-11): the old logic silently reset any non-64-hex password (e.g. a
-    // legacy PBKDF2 hash) back to admin/admin — meaning a routine upgrade
-    // could quietly reopen the admin account to the world. New behavior:
-    //   ADMIN_PASS set     -> explicit reset to that value (operator intent)
-    //   password empty    -> random password, printed once to the log
-    //   legacy-format     -> LEFT UNTOUCHED, only a warning is logged, so an
-    //                        existing deployment is never locked out nor
-    //                        silently reset by upgrading.
-    const adminPass = adminUser ? String(adminUser.password || "").trim() : ""
-    // A-02：PBKDF2（本移植的默认写入格式）必须被视为「已初始化」。
-    // 历史实现只认 Go 双层 SHA256 的 64 位 hex，导致 PBKDF2 密码永远被判为
-    // 无效：每次登录都用 ADMIN_PASS 重置密码、更换盐并整库落盘，管理员在后台
-    // 改的密码永远不生效，任意未认证请求还能反复踢掉管理员会话。
-    const isValidFormat =
-      isHex64(adminPass) || isPbkdf2PasswordFormat(adminPass)
-    if (adminUser && !isValidFormat) {
-      const envPass =
-        (envCtx && envCtx.ADMIN_PASS) ||
-        (typeof process !== "undefined" ? process.env?.ADMIN_PASS : "") ||
-        ""
-      // 无法识别格式（空密码 / 历史遗留格式）时，ADMIN_PASS 可显式重置一次；
-      // 重置后写入的是 PBKDF2（上面已纳入有效格式），下一次调用不会再进入
-      // 本分支，因此不会像历史实现那样每次登录都重置并踢掉会话。
-      if (envPass) {
-        await setUserPassword(adminUser, envPass)
-        await saveDb(db, envCtx)
-      } else if (!adminPass) {
-        // 未初始化：不再自动生成随机密码，交由 Web 安装向导（POST /api/public/init/setup）完成。
-        // 前端会在 /api/public/init_status 返回未初始化时自动跳转到安装向导。
-        console.warn(
-          "[SECURITY] Admin password is empty and no ADMIN_PASS is set — the system is NOT initialized. " +
-            "Open the site in a browser to run the setup wizard, or set ADMIN_PASS to initialize automatically.",
-        )
-      } else {
-        console.warn(
-          "[SECURITY] Admin password uses a legacy hash format this build cannot verify; " +
-            "it has been left untouched. Log in with your existing password and re-set it, " +
-            "or set ADMIN_PASS to force a reset. It will NOT be reset to a default value.",
-        )
+      await setUserPassword(account, envPass)
+      if (!current) latest.users.push(account)
+      if (!latest.users.some((user: any) => user.role === 1)) {
+        latest.users.push({
+          id: latest.users.some((user: any) => Number(user.id) === 2)
+            ? await allocateUserId(latest, envCtx) : 2,
+          username: "guest",
+          password: "",
+          role: 1,
+          permission: 0,
+          base_path: "/",
+          disabled: true,
+          sso_id: "",
+          allow_ldap: false,
+          pwd_update_at: now,
+        })
       }
-    }
+      if (!(await saveDb(latest, envCtx))) throw new Error("Unable to persist the administrator account")
+      markPersisted()
+      return { db: latest, users: latest.users }
+    })
+  } catch (error) {
+    if (!(error instanceof InitializationInProgressError)) throw error
+    const latest = await getDb(envCtx, { fresh: true })
+    return { db: latest, users: latest.users || [] }
   }
-  return { db, users: db.users }
 }
+
 
 export async function authUserFromReq(
   c: any,
@@ -614,21 +596,13 @@ export async function authUserFromReq(
  * TOTP 重放防护：verifyTotpCode 带 ±1 窗口（约 60~90s 内同一枚码都算有效），
  * 因此一枚码可被重复使用。这里记录「已消费」的码并在窗口期内拒绝第二次。
  */
-const usedTotpCodes = new Map<string, number>()
 const TOTP_CODE_TTL_MS = 90 * 1000
 
-function consumeTotpCode(userId: any, code: string): boolean {
-  const now = Date.now()
-  const key = `${userId}:${code}`
-  const seenAt = usedTotpCodes.get(key)
-  if (seenAt !== undefined && now - seenAt < TOTP_CODE_TTL_MS) return false
-  if (usedTotpCodes.size > 4096) {
-    for (const [k, t] of usedTotpCodes) {
-      if (now - t >= TOTP_CODE_TTL_MS) usedTotpCodes.delete(k)
-    }
-  }
-  usedTotpCodes.set(key, now)
-  return true
+async function consumeOtpRecord(env: any, key: string, step?: number): Promise<boolean> {
+  return updateSecurityRecord(env, key, (previous) => {
+    if (previous && (step === undefined || !/^\d+$/.test(previous) || Number(previous) >= step)) return undefined
+    return String(step ?? 1)
+  })
 }
 
 /**
@@ -651,6 +625,7 @@ async function tryConsumeBackupCode(
       typeof item === "string" && constantTimeEqualHex(item, hashed),
   )
   if (idx < 0) return false
+  if (!(await consumeOtpRecord(c.env, `openlist_recovery_${matchedUser.id}_${hashed}`))) return false
   stored.splice(idx, 1)
   matchedUser.otp_backup_codes = stored
   try {
@@ -659,7 +634,7 @@ async function tryConsumeBackupCode(
     const target = (db?.users || []).find((u: any) => u.id === matchedUser.id)
     if (target) {
       target.otp_backup_codes = stored
-      await saveDb(db, c.env)
+      if (!(await saveDb(db, c.env))) throw new Error("Unable to save recovery codes")
     }
   } catch (e: any) {
     console.warn("[Auth] 恢复码作废写入失败:", e?.message || e)
@@ -680,8 +655,9 @@ export async function checkUserOtp(matchedUser: any, body: any, c: any, db: any)
       message: "OTP code required",
     }
   }
-  const valid = await verifyTotpCode(matchedUser.otp_secret, otpCode)
-  if (!valid) {
+  const normalized = otpCode.replace(/\s/g, "")
+  const step = await matchedTotpStep(matchedUser.otp_secret, normalized)
+  if (step === null) {
     // 验证器不在手边时用恢复码登录：命中即作废（单次使用）
     if (await tryConsumeBackupCode(matchedUser, otpCode, db, c)) {
       return {
@@ -698,20 +674,12 @@ export async function checkUserOtp(matchedUser: any, body: any, c: any, db: any)
       message: "Invalid OTP code",
     }
   }
-  if (!consumeTotpCode(matchedUser.id, otpCode)) {
-    return {
-      ok: false,
-      code: 401,
-      httpStatus: 401 as const,
-      message: "OTP code already used",
-    }
-  }
   // 跨 isolate / 冷启动的重放：内存 Map 不共享，必须把「最后一次消费的码」
   // 落到共享 DB。同一枚码在 TOTP 有效窗口内第二次出现一律拒绝。
   const now = Date.now()
   const lastAt = Number(matchedUser.otp_last_at || 0)
   if (
-    matchedUser.otp_last_code === otpCode &&
+    String(matchedUser.otp_last_code || "").replace(/\s/g, "") === normalized &&
     now - lastAt < TOTP_CODE_TTL_MS
   ) {
     return {
@@ -721,12 +689,9 @@ export async function checkUserOtp(matchedUser: any, body: any, c: any, db: any)
       message: "OTP code already used",
     }
   }
-  matchedUser.otp_last_code = otpCode
-  matchedUser.otp_last_at = now
-  try {
-    await saveDb(db, c.env)
-  } catch (e: any) {
-    console.warn("[Auth] 记录 TOTP 消费状态失败:", e?.message || e)
+  const secretId = await staticHash(matchedUser.otp_secret)
+  if (!(await consumeOtpRecord(c.env, `openlist_totp_${matchedUser.id}_${secretId}`, step))) {
+    return { ok: false, code: 401, httpStatus: 401 as const, message: "OTP code already used" }
   }
   return { ok: true, code: 200, httpStatus: 200 as const, message: "ok" }
 }
@@ -754,6 +719,8 @@ export async function issueOtpPendingToken(
     type: OTP_PENDING_TYPE,
     id: user.id,
     username: user.username,
+    pwd_ts: passwordStampOf(user),
+    epoch: Number(user.token_epoch ?? 0),
     iss: JWT_ISSUER,
     aud: JWT_AUDIENCE,
     exp: Math.floor(Date.now() / 1000) + OTP_PENDING_TTL_SEC,
@@ -806,7 +773,8 @@ authRouter.post("/otp/login", async (c) => {
 
   const db = await getDb(c.env)
   const user = (db.users || []).find((u: any) => u.id === payload.id)
-  if (!user || user.disabled) {
+  if (!user || user.disabled || payload.pwd_ts !== passwordStampOf(user) ||
+      payload.epoch !== Number(user.token_epoch ?? 0)) {
     return c.json({ code: 401, message: "Unauthorized", data: null }, 401)
   }
   // 未开启 2FA 的账号不应当走这条路：pending 令牌只由 SSO/WebAuthn 在检测到
@@ -845,11 +813,14 @@ authRouter.post("/otp/login", async (c) => {
   await clearLoginFailures(c, user.username, c.env)
 
   // pending 令牌一次性使用：兑换成功即撤销，避免同一枚被反复尝试兑换
-  await revokeToken(
-    String(payload.jti || ""),
-    Number(payload.exp || 0),
+  if (typeof payload.jti !== "string" || !payload.jti || !(await updateSecurityRecord(
     c.env,
-  )
+    `openlist_otp_pending_used_${encodeKeyPart(payload.jti)}`,
+    (current) => current ? undefined : String(payload.exp),
+    Number(payload.exp) * 1000,
+  ))) {
+    return c.json({ code: 401, message: "otp pending token already used", data: null }, 401)
+  }
 
   const fullPayload = {
     id: user.id,

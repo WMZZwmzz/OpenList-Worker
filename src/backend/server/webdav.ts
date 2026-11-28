@@ -24,6 +24,7 @@ import {
   canWrite as canWriteMeta,
   canWriteContentBypassUserPerms,
   getNearestMeta,
+  filterReadableChildren,
 } from "../pkg/meta"
 import type { Meta } from "../pkg/meta"
 import {
@@ -34,6 +35,7 @@ import {
   removeItems,
   moveItems,
   copyItems,
+  StoragePermissionError,
 } from "../internal/op/storage"
 import { buildWebDavPropfindResponse } from "../internal/webdav/webdav"
 import { safeErrorMessage } from "../pkg/errs"
@@ -93,7 +95,7 @@ async function webdavAuth(
       const user = users.find(
         (u: any) => u.username === username && !u.disabled,
       )
-      if (!user) return null
+      if (!user || user.otp_secret) return null
       // 空密码用户：只允许 guest 账号（AList 兼容语义）。
       //
       // M-6：未初始化的实例里 admin 的 password 就是空字符串，若这里不看角色，
@@ -240,7 +242,6 @@ async function deniedByMetaWrite(
   } catch {
     meta = null
   }
-  if (!meta) return false
   if (isAdmin(user)) return false
   if (
     requireContentPerm &&
@@ -377,7 +378,7 @@ webdavRouter.all("/*", async (c) => {
   const davPath = davPathOf(c)
   const actualPath = scopedDavPath(user, davPath)
   if (!isWithinUserRoot(user, actualPath)) return c.text("Forbidden", 403)
-  const ctx = getStorageRequestContext(c, user)
+  const ctx = { ...getStorageRequestContext(c, user), metaPassword }
 
   try {
     switch (method) {
@@ -404,7 +405,10 @@ webdavRouter.all("/*", async (c) => {
         const isSelfOnly = depth.trim() === "0"
         const items = isSelfOnly
           ? []
-          : ((await listItems(actualPath, ctx)).content || []).map((it: any) => ({
+          : (await filterReadableChildren(
+              (await listItems(actualPath, ctx)).content,
+              actualPath, user, metaPassword, c.env,
+            )).map((it) => ({
               name: it.name,
               size: it.size || 0,
               isFolder: !!it.is_dir,
@@ -520,7 +524,7 @@ webdavRouter.all("/*", async (c) => {
         ) {
           return metaForbidden(c)
         }
-        await moveItems(src.dir, dst.dir, [src.name], ctx)
+        await moveItems(src.dir, dst.dir, [src.name], ctx, dst.name)
         return c.body(null, 201)
       }
 
@@ -543,7 +547,7 @@ webdavRouter.all("/*", async (c) => {
         if (await deniedByMetaWrite(c, user, dst.dir, false)) {
           return metaForbidden(c)
         }
-        await copyItems(src.dir, dst.dir, [src.name], ctx)
+        await copyItems(src.dir, dst.dir, [src.name], ctx, dst.name)
         return c.body(null, 201)
       }
 
@@ -556,6 +560,7 @@ webdavRouter.all("/*", async (c) => {
         return c.text("Method Not Allowed", 405)
     }
   } catch (e: any) {
+    if (e instanceof StoragePermissionError) return metaForbidden(c)
     const msg = safeErrorMessage(e)
     if (msg.includes("not found") || msg.includes("storage not found")) {
       return c.text("Not Found", 404)

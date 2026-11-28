@@ -44,10 +44,6 @@ on:
 permissions:
   contents: read
 
-# A-47：前端版本必须固定，否则每次构建拉取 registry 的 latest，产物不可复现。
-env:
-  FRONTEND_VERSION: "4.2.6"
-
 concurrency:
   group: build-verify-${{ github.ref }}
   cancel-in-progress: true
@@ -126,7 +122,7 @@ jobs:
         run: |
           fail=0
           for f in "cloud-functions/[[default]].js" "node-functions/[[default]].js"; do
-            if ! git show "HEAD:$f" | head -1 | grep -q "PLACEHOLDER"; then
+            if ! git show "HEAD:$f" | sed -n '1p' | grep -q "PLACEHOLDER"; then
               echo "::error::$f 在仓库里不是占位文件 —— 疑似误提交了构建产物。请还原为占位内容（产物由部署构建生成，不入库）。"
               fail=1
             fi

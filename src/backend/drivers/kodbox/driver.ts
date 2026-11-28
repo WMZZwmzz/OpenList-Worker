@@ -74,6 +74,7 @@ export class DriverKodbox implements StorageDriver {
       }
       if (!item.is_dir) {
         item.raw_url = this.client.downloadUrl(entry.path || full)
+        item.raw_url_private = true
       }
       return item
     }

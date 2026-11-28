@@ -58,11 +58,14 @@ export const cfkvDriver: Driver = {
     return await resp.text()
   },
 
-  async put(key: string, value: string, env?: any): Promise<void> {
+  async put(key: string, value: string, env?: any, expiresAt?: number): Promise<void> {
     const config = getCfKvConfig(env)
     if (!config) throw new Error("Cloudflare KV API not configured")
 
-    const url = buildUrl(config, `/values/${encodeURIComponent(key)}`)
+    const url = new URL(buildUrl(config, `/values/${encodeURIComponent(key)}`))
+    if (expiresAt !== undefined) {
+      url.searchParams.set("expiration_ttl", String(Math.max(60, Math.ceil((expiresAt - Date.now()) / 1000))))
+    }
     const resp = await fetch(url, {
       method: "PUT",
       headers: { Authorization: `Bearer ${config.apiToken}` },

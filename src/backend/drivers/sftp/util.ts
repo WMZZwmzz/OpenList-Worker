@@ -118,7 +118,7 @@ export class SFTPClientWrapper {
     // D-7：ssh2 在未提供 hostVerifier 时**接受任意主机密钥**，SFTP 会话可被
     // 中间人解密/篡改（凭据与文件内容一起暴露）。这里按配置做严格比对：
     //   - host_key 形如 `SHA256:<base64>` 或公钥 base64 → 必须完全一致；
-    //   - 未配置 → TOFU：接受首次见到的密钥，但把指纹打进日志，便于事后固化。
+    //   - 未配置时拒绝连接，并记录待独立核对的指纹。
     const expectedHostKey = String((this.addition as any).host_key || "").trim()
     config.hostVerifier = (
       key: Buffer,
@@ -129,9 +129,9 @@ export class SFTPClientWrapper {
         if (!expectedHostKey) {
           console.warn(
             `[SFTP] ${host}:${port} host key is not pinned; saw ${fingerprint}. ` +
-              `Set "host_key" to this value to enable strict verification.`,
+              `Verify this fingerprint out of band before configuring "host_key".`,
           )
-          verify(true)
+          verify(false)
           return
         }
         verify(

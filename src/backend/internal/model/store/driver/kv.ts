@@ -7,7 +7,7 @@
  *
  * 自动检测环境并选择合适的模式。
  */
-import { sanitizeProxyOrigin } from "../proxy"
+import { configuredKvProxyOrigin } from "../proxy"
 import { KV_HEALTH_PROBE_KEY, readFormat } from "../config"
 import type { Driver, EnvContext } from "../types"
 
@@ -55,11 +55,12 @@ function getKvBinding(env?: any): any | null {
  *     形成循环依赖；
  *  2. 打包产物中不能依赖源码相对路径的动态 import。
  *
- * 因此 KV 代理模式要求显式配置 JWT_SECRET（推荐 32+ 字符，不强制长度）。
+ * 因此 KV 代理模式要求显式配置 EO_KV_PROXY_SECRET（推荐 32+ 字符，不强制长度）。
  */
 function getProxySecret(env?: EnvContext): string | null {
   try {
-    const s = env?.JWT_SECRET
+    const s = env?.EO_KV_PROXY_SECRET ??
+      (typeof process !== "undefined" ? process.env?.EO_KV_PROXY_SECRET : undefined)
     // 只要求「非空」，不再强制 >=16：
     //   - 强制长度会把用户合法设置的短密钥判成「未配置」，进而报一个
     //     看起来无关的 NO_STORAGE / PROXY_CONFIG 错误，误导排查方向；
@@ -76,7 +77,7 @@ function getProxySecret(env?: EnvContext): string | null {
  * 当前环境是否有充分依据启用 EdgeOne KV HTTP 代理探测。
  *
  * `__requestOrigin` 不能作为平台依据：index.ts 会给所有平台和自托管请求注入它。
- * 旧实现只要同时看到 origin 与 JWT_SECRET，就会在 DB_DRIVER=auto 时请求当前站点
+ * 旧实现只要同时看到请求 origin 与签名密钥，就会在 DB_DRIVER=auto 时请求当前站点
  * 的 /kv-list；没有该代理的站点若恰好把未知路径回退成 HTML 200，便会被误判为
  * KV 可用，随后把 HTML 当 JSON 读取，并让 /env_check 错报 ready=true。
  *
@@ -93,7 +94,7 @@ function shouldProbeProxy(env?: any): boolean {
     typeof process !== "undefined" ? (process as any).env || {} : {}
   return Boolean(
     configured === "kv" ||
-    env?.EO_KV_URLS ||
+    configuredKvProxyOrigin(env) ||
     env?.TENCENTCLOUD_SCF_FUNCTIONNAME ||
     procEnv.TENCENTCLOUD_SCF_FUNCTIONNAME,
   )
@@ -104,7 +105,7 @@ function shouldProbeProxy(env?: any): boolean {
  *
  * Triggered when all of the following hold:
  *  1. The current env has no KV binding, so the HTTP proxy must be used.
- *  2. No JWT_SECRET is configured at all, so the proxy cannot be
+ *  2. No EO_KV_PROXY_SECRET is configured at all, so the proxy cannot be
  *     authenticated.
  *
  * The combination "no binding + proxy required" only occurs on EdgeOne Node
@@ -123,13 +124,13 @@ export function checkProxyConfig(env?: any): string | null {
   }
 
   return (
-    "KV proxy mode requires the JWT_SECRET environment variable to be set.\n" +
+    "KV proxy mode requires the EO_KV_PROXY_SECRET environment variable to be set.\n" +
     "Reason: EdgeOne Node Functions cannot access KV directly and must go " +
     "through an Edge Function proxy, whose authentication depends on this " +
     "secret.\n" +
     "Add it under Environment Variables in the EdgeOne project settings, for " +
     "example:\n" +
-    "  JWT_SECRET=<random string, 32+ characters recommended>\n" +
+    "  EO_KV_PROXY_SECRET=<random string, 32+ characters recommended>\n" +
     "Generate one with: openssl rand -hex 32"
   )
 }
@@ -149,40 +150,16 @@ function buildProxyHeaders(env?: EnvContext): HeadersInit {
     headers["X-Internal-Call"] = sharedSecret
   }
 
-  // 如果有用户 token，也携带上（用于角色校验）
-  const userToken = (env as any)?._currentUserToken
-  if (userToken) {
-    headers["Authorization"] = `Bearer ${userToken}`
-  }
-
   return headers
 }
 
 /**
  * 获取 HTTP 代理基础 URL（必须是绝对地址）。
  *
- * Node 的 fetch 不接受相对 URL（会抛 ERR_INVALID_URL），因此这里不能返回 ""。
- * 优先级：
- *  1. EO_KV_URLS —— 显式配置的完整地址（跨域 / 本地调试）
- *  2. __requestOrigin —— 由 index.ts 中间件注入的当前请求 origin，
- *     即同一部署的自身域名，用于 Node 云函数自调用 Edge Function
+ * The internal credential is sent only to the configured HTTPS origin.
  */
 function getProxyBaseUrl(env?: EnvContext): string {
-  if (!env) return ""
-
-  const explicit = (env as any).EO_KV_URLS
-  if (explicit) {
-    const safe = sanitizeProxyOrigin(explicit, env)
-    if (safe) return safe
-  }
-
-  const origin = (env as any).__requestOrigin
-  if (origin) {
-    const safe = sanitizeProxyOrigin(origin, env)
-    if (safe) return safe
-  }
-
-  return ""
+  return configuredKvProxyOrigin(env) ?? ""
 }
 
 /**
@@ -219,6 +196,7 @@ async function probeProxy(
   try {
     const url = `${baseUrl}/kv-list?prefix=__health__`
     const response = await fetch(url, {
+      redirect: "error",
       method: "GET",
       headers: buildProxyHeaders(env),
     })
@@ -385,6 +363,7 @@ export const kvDriver: Driver = {
 
     try {
       const response = await fetch(url, {
+        redirect: "error",
         method: "GET",
         headers: buildProxyHeaders(env),
       })
@@ -407,12 +386,18 @@ export const kvDriver: Driver = {
     }
   },
 
-  async put(key: string, value: string, env?: any): Promise<void> {
+  async put(key: string, value: string, env?: any, expiresAt?: number): Promise<void> {
     const kv = getKvBinding(env)
 
     // 模式1: Binding 模式
     if (kv) {
-      await kv.put(key, value)
+      if (expiresAt !== undefined && kv.constructor?.name === "KVNamespace") {
+        await kv.put(key, value, {
+          expirationTtl: Math.max(60, Math.ceil((expiresAt - Date.now()) / 1000)),
+        })
+      } else {
+        await kv.put(key, value)
+      }
       return
     }
 
@@ -422,6 +407,7 @@ export const kvDriver: Driver = {
 
     try {
       const response = await fetch(url, {
+        redirect: "error",
         method: "POST",
         headers: buildProxyHeaders(env),
         body: JSON.stringify({ key, value }),
@@ -451,6 +437,7 @@ export const kvDriver: Driver = {
 
     try {
       const response = await fetch(url, {
+        redirect: "error",
         method: "DELETE",
         headers: buildProxyHeaders(env),
       })
@@ -550,6 +537,7 @@ export const kvDriver: Driver = {
 
     try {
       const response = await fetch(url, {
+        redirect: "error",
         method: "GET",
         headers: buildProxyHeaders(env),
       })

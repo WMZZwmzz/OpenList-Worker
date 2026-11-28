@@ -1,12 +1,14 @@
 import { resolvePath, getDb, getSettings, saveDb } from "../model/db"
-import { decodePathFully, encodeDownloadPath } from "../../pkg/path"
+import { canonicalVirtualPath, decodePathFully, encodeDownloadPath } from "../../pkg/path"
 import {
   canWrite as canWriteMeta,
+  canAccess,
   getNearestMeta,
-  type Meta,
+  metaCoversPath,
 } from "../../pkg/meta"
-import { isWithinUserRoot, type UserPermissionObj } from "../../pkg/permission"
-import { isSafeUrl } from "../../pkg/http"
+import { isAdmin, isWithinUserRoot, type UserPermissionObj } from "../../pkg/permission"
+import { fetchCheckedDownload, getTrustedHosts } from "../../pkg/http"
+import { assertLocalPathInsideRoot } from "../../pkg/local-fs-guard"
 import { canUseProxyEndpoint, normalizeExtList } from "../driver/proxy"
 import { FileItem, StorageDriver, calcFileType } from "../driver/base"
 import { Onedrive } from "../../drivers/onedrive/driver"
@@ -159,12 +161,44 @@ export interface StorageRequestContext {
    * write_users 白名单；内部调用（管理员任务、迁移、驱动自调）不传即保持原语义。
    */
   user?: UserPermissionObj | null
+  metaPassword?: string
   /**
    * F-405 残留收尾：客户端 IP（来自 pkg/client-ip，可能为 "unknown"）。
    * 驱动可选用它参与 CDN 防盗链签名（如 bunny_storage 的
    * cdn_token_include_ip）；不传或 "unknown" 时驱动保持无 IP 签名行为。
    */
   clientIp?: string
+}
+
+export class StoragePermissionError extends Error {
+  constructor() {
+    super("Permission denied")
+  }
+}
+
+/** Check every ACL boundary a native recursive driver operation could affect. */
+async function assertTreeAccess(
+  path: string,
+  mode: "read" | "write" | "move",
+  context?: StorageRequestContext,
+): Promise<void> {
+  assertWithinUserRoot(path, context)
+  const user = context?.user
+  if (!user || isAdmin(user)) return
+
+  const root = canonicalVirtualPath(path)
+  const db = await getDb(context?.env)
+  const affected = new Set<string>([root])
+  for (const meta of db.metas || []) {
+    if (metaCoversPath(root, meta.path, true)) affected.add(canonicalVirtualPath(meta.path))
+  }
+  for (const target of affected) {
+    const meta = await getNearestMeta(target, context?.env)
+    if ((mode !== "write" && !canAccess(user, meta, target, context?.metaPassword)) ||
+        (mode !== "read" && !canWriteMeta(user, meta, target))) {
+      throw new StoragePermissionError()
+    }
+  }
 }
 
 /**
@@ -179,14 +213,9 @@ async function assertMetaWritable(
 ): Promise<void> {
   const user = requestContext?.user
   if (!user) return
-  let meta: Meta | null = null
-  try {
-    meta = await getNearestMeta(virtualPath, requestContext?.env)
-  } catch {
-    meta = null
-  }
+  const meta = await getNearestMeta(virtualPath, requestContext?.env)
   if (!canWriteMeta(user, meta, virtualPath)) {
-    throw new Error("permission denied: not in write_users")
+    throw new StoragePermissionError()
   }
 }
 
@@ -209,7 +238,7 @@ function assertWithinUserRoot(
   const user = requestContext?.user
   if (!user) return
   if (!isWithinUserRoot(user, virtualPath)) {
-    throw new Error("permission denied: path escapes the user base path")
+    throw new StoragePermissionError()
   }
 }
 
@@ -1660,7 +1689,7 @@ export async function makeDirectory(
   }
   const driver = await getDriver(resolved.storage!.driver, resolved.storage)
   try {
-    await driver.mkdir(virtualPath, resolved.physical!)
+    await driver.mkdir(virtualPath, resolved.physical!, requestContext)
   } finally {
     await flushPendingDriverState(
       resolved.storage!.driver,
@@ -1676,24 +1705,30 @@ export async function renameItem(
   newName: string,
   requestContext?: StorageRequestContext,
 ): Promise<void> {
-  await assertMetaWritable(virtualPath, requestContext)
   assertItemName(newName)
   assertWithinUserRoot(virtualPath, requestContext)
   // F-186：同名 rename 必须是 no-op。R2/S3 的 rename 是 copy-then-delete
   // （copyObject(src,dst) 后 delete(src)），src===dst 时先覆盖自身再把对象
   // 删掉；目录同名 rename 还会删光源前缀下的所有顶层对象。按 resolvePath
   // 的同一套解码视图比较，避免 `%20` 之类的编码差异绕过。
-  const currentName = virtualPath.slice(virtualPath.lastIndexOf("/") + 1)
+  const source = canonicalVirtualPath(virtualPath)
+  const slash = source.lastIndexOf("/")
+  const currentName = source.slice(slash + 1)
   if (decodePathFully(currentName) === decodePathFully(newName)) {
     return
   }
-  const resolved = await resolvePath(virtualPath, requestContext?.env)
-  if (resolved.isVirtual) {
+  const destination = `${source.slice(0, slash)}/${newName}`
+  await assertTreeAccess(source, "move", requestContext)
+  await assertTreeAccess(destination, "write", requestContext)
+  const resolved = await resolvePath(source, requestContext?.env)
+  const target = await resolvePath(destination, requestContext?.env)
+  if (resolved.isVirtual || resolved.relative === "/" || target.isVirtual || target.relative === "/") {
     throw new Error("failed get storage: storage not found")
   }
+  assertSameStorage(resolved, target)
   const driver = await getDriver(resolved.storage!.driver, resolved.storage)
   try {
-    await driver.rename(virtualPath, resolved.physical!, newName)
+    await driver.rename(source, resolved.physical!, decodePathFully(newName), requestContext)
   } finally {
     await flushPendingDriverState(
       resolved.storage!.driver,
@@ -1711,16 +1746,17 @@ export async function removeItems(
 ): Promise<void> {
   for (const name of names) {
     assertItemName(name)
+    await assertTreeAccess(`${dir}/${name}`, "write", requestContext)
+  }
+  for (const name of names) {
     const itemVirtual = `${dir}/${name}`
-    await assertMetaWritable(itemVirtual, requestContext)
-    assertWithinUserRoot(itemVirtual, requestContext)
     const resolved = await resolvePath(itemVirtual, requestContext?.env)
     if (resolved.isVirtual) {
       throw new Error("failed get storage: storage not found")
     }
     const driver = await getDriver(resolved.storage!.driver, resolved.storage)
     try {
-      await driver.remove(itemVirtual, resolved.physical!, [name])
+      await driver.remove(itemVirtual, resolved.physical!, [name], requestContext)
     } finally {
       await flushPendingDriverState(
         resolved.storage!.driver,
@@ -1737,6 +1773,7 @@ export async function moveItems(
   dstDir: string,
   names: string[],
   requestContext?: StorageRequestContext,
+  destinationName?: string,
 ): Promise<void> {
   // F-186：目标目录等于源目录时 move 必须是 no-op（WebDAV 同路径 MOVE、
   // 客户端重放都会命中）。R2/S3 的 move 同样是 copy-then-delete，
@@ -1745,16 +1782,22 @@ export async function moveItems(
     const decoded = decodePathFully(dir)
     return decoded.length > 1 ? decoded.replace(/\/+$/, "") : decoded
   }
-  const sameDir = normalizeDir(srcDir) === normalizeDir(dstDir)
+  if (destinationName !== undefined && names.length !== 1) {
+    throw new Error("A destination name requires one source item")
+  }
+  const sameDir = destinationName === undefined && normalizeDir(srcDir) === normalizeDir(dstDir)
   for (const name of names) {
     assertItemName(name)
     if (sameDir) continue
+    const targetName = destinationName ?? name
+    assertItemName(targetName)
+    await assertTreeAccess(`${srcDir}/${name}`, "move", requestContext)
+    await assertTreeAccess(`${dstDir}/${targetName}`, "write", requestContext)
+  }
+  for (const name of names) {
+    if (sameDir) continue
     const srcVirtual = `${srcDir}/${name}`
-    const dstVirtual = `${dstDir}/${name}`
-    await assertMetaWritable(srcVirtual, requestContext)
-    await assertMetaWritable(dstVirtual, requestContext)
-    assertWithinUserRoot(srcVirtual, requestContext)
-    assertWithinUserRoot(dstVirtual, requestContext)
+    const dstVirtual = `${dstDir}/${destinationName ?? name}`
     const srcResolved = await resolvePath(srcVirtual, requestContext?.env)
     const dstResolved = await resolvePath(dstVirtual, requestContext?.env)
     if (srcResolved.isVirtual || dstResolved.isVirtual) {
@@ -1798,6 +1841,7 @@ export async function moveItems(
         [name],
         srcResolved.physical!,
         dstResolved.physical!,
+        requestContext,
       )
     } finally {
       await flushPendingDriverState(
@@ -1815,15 +1859,21 @@ export async function copyItems(
   dstDir: string,
   names: string[],
   requestContext?: StorageRequestContext,
+  destinationName?: string,
 ): Promise<void> {
+  if (destinationName !== undefined && names.length !== 1) {
+    throw new Error("A destination name requires one source item")
+  }
   for (const name of names) {
     assertItemName(name)
+    const targetName = destinationName ?? name
+    assertItemName(targetName)
+    await assertTreeAccess(`${srcDir}/${name}`, "read", requestContext)
+    await assertTreeAccess(`${dstDir}/${targetName}`, "write", requestContext)
+  }
+  for (const name of names) {
     const srcVirtual = `${srcDir}/${name}`
-    const dstVirtual = `${dstDir}/${name}`
-    await assertMetaWritable(srcVirtual, requestContext)
-    await assertMetaWritable(dstVirtual, requestContext)
-    assertWithinUserRoot(srcVirtual, requestContext)
-    assertWithinUserRoot(dstVirtual, requestContext)
+    const dstVirtual = `${dstDir}/${destinationName ?? name}`
     const srcResolved = await resolvePath(srcVirtual, requestContext?.env)
     const dstResolved = await resolvePath(dstVirtual, requestContext?.env)
     if (srcResolved.isVirtual || dstResolved.isVirtual) {
@@ -1845,6 +1895,7 @@ export async function copyItems(
         [name],
         srcResolved.physical!,
         dstResolved.physical!,
+        requestContext,
       )
     } finally {
       await flushPendingDriverState(
@@ -1871,7 +1922,7 @@ export async function putItem(
   }
   const driver = await getDriver(resolved.storage!.driver, resolved.storage)
   try {
-    await driver.put(virtualPath, resolved.physical!, content)
+    await driver.put(virtualPath, resolved.physical!, content, requestContext)
   } finally {
     await flushPendingDriverState(
       resolved.storage!.driver,
@@ -1961,7 +2012,12 @@ export async function readFileRange(
   if (!item?.raw_url) {
     // LocalDriver 没有 raw_url（本地文件不走 HTTP）。Node 运行时直接读区间，
     // 否则本地存储的音频/图片永远读不到标签与封面（PR #148 评审 #25）。
-    if (resolved.storage.driver === "local") {
+    if (String(resolved.storage.driver).toLowerCase() === "local") {
+      try {
+        await assertLocalPathInsideRoot(resolved.physical!, resolved.rootFolder)
+      } catch {
+        return null
+      }
       return readLocalRange(resolved.physical!, start, want)
     }
     return null
@@ -1972,59 +2028,16 @@ export async function readFileRange(
     Range: `bytes=${start}-${start + want - 1}`,
   }
   try {
-    // 手动跟随重定向：默认 fetch 会自动跳转，既绕过 SSRF 校验，也会把
-    // raw_url_headers（Cookie/Authorization）原样带给第三方。每一跳都重新
-    // 校验目标地址，跨域时丢弃凭据头（对齐 server/raw.ts 的 safeProxyFetch）。
-    let currentUrl = item.raw_url
-    let currentHeaders: Record<string, string> = { ...headers }
-    let res: Response | null = null
-    for (let hop = 0; hop < 5; hop++) {
-      // 首跳地址来自管理员配置的驱动（可能是有意为之的内网存储），不做
-      // SSRF 拦截；后续每一跳都必须重新校验，防止公网地址 302 到内网。
-      if (hop > 0) {
-        let safe = false
-        try {
-          safe = isSafeUrl(currentUrl)
-        } catch {
-          safe = false
-        }
-        if (!safe) return null
-      }
-      res = await fetch(currentUrl, {
-        headers: currentHeaders,
-        redirect: "manual",
-      })
-      if (res.status < 300 || res.status >= 400) break
-      const loc = res.headers.get("location")
-      if (!loc) return null
-      let next: URL
-      try {
-        next = new URL(loc, currentUrl)
-      } catch {
-        return null
-      }
-      if (next.origin !== new URL(currentUrl).origin) {
-        currentHeaders = { Range: currentHeaders.Range }
-      }
-      try {
-        await res.body?.cancel()
-      } catch {
-        /* ignore */
-      }
-      currentUrl = next.toString()
-    }
-    if (!res) return null
+    const trustedHosts = getTrustedHosts(resolved.storage.addition, requestContext?.env)
+    const res = await fetchCheckedDownload(item.raw_url, { headers, signal: AbortSignal.timeout(30_000) }, "Media range read", trustedHosts)
     if (!res.ok && res.status !== 206) return null
 
-    if (res.status === 206) {
-      const buf = new Uint8Array(await res.arrayBuffer())
-      return buf.subarray(0, Math.min(buf.length, want))
-    }
-
-    // 200：上游忽略了 Range（或本地文件驱动）。流式跳过 offset。
-    if (!res.body) {
-      const buf = new Uint8Array(await res.arrayBuffer())
-      return buf.subarray(start, start + want)
+    // Upstreams that ignore Range may require discarding a bounded prefix.
+    const skipBytes = res.status === 206 ? 0 : start
+    if (!res.body) return null
+    if (skipBytes > MAX_MEDIA_READ_BYTES) {
+      await res.body.cancel()
+      return null
     }
     const reader = res.body.getReader()
     let skipped = 0
@@ -2035,8 +2048,8 @@ export async function readFileRange(
         const { done, value } = await reader.read()
         if (done || !value) break
         let chunk = value
-        if (skipped < start) {
-          const drop = Math.min(chunk.length, start - skipped)
+        if (skipped < skipBytes) {
+          const drop = Math.min(chunk.length, skipBytes - skipped)
           skipped += drop
           chunk = chunk.subarray(drop)
           if (chunk.length === 0) continue

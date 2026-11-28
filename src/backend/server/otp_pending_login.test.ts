@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { Hono } from "hono"
-import { saveDb, __resetDbCacheForTest } from "../internal/model/db"
+import { getDb, saveDb, __resetDbCacheForTest } from "../internal/model/db"
 import { authRouter, issueOtpPendingToken } from "./auth"
 import { getUserFromContext } from "./middlewares"
 import { generateTotpCode, generateTotpSecret } from "../pkg/totp"
@@ -65,7 +65,7 @@ test("H-2: otp_pending 令牌不能当会话凭证使用", async () => {
   await seedUser(env)
 
   const pending = await issueOtpPendingToken(
-    { id: 1, username: "admin", role: 2 },
+    (await getDb(env)).users[0],
     { env } as any,
   )
   const res = await appOf().request(
@@ -84,7 +84,7 @@ test("H-2: 待兑换令牌 + 正确 TOTP 才能换到完整会话令牌", async 
   const app = appOf()
 
   const pending = await issueOtpPendingToken(
-    { id: 1, username: "admin", role: 2 },
+    (await getDb(env)).users[0],
     { env } as any,
   )
 

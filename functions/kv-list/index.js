@@ -1,7 +1,7 @@
 /**
  * GET /kv-list?prefix=xxx
  *
- * 列出 KV 键。需通过鉴权（内部调用标识 或 管理员 JWT）。
+ * 列出 KV 键。需通过 KV 服务鉴权。
  *
  * EdgeOne KV list() 语义（依据官方 functions-kv 示例）：
  *   page.keys     -> [{ key, ttl, meta }]

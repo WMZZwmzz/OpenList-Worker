@@ -8,6 +8,8 @@ import {
   FileItem,
   calcFileType,
 } from "../../internal/driver/base"
+import { fetchCheckedDownload, getTrustedHosts } from "../../pkg/http"
+import { streamToBuffer } from "../../pkg/stream"
 import {
   CryptCipher,
   BLOCK_DATA_SIZE,
@@ -17,6 +19,9 @@ import {
   FILE_MAGIC_SIZE,
   incrementNonce,
 } from "./cipher"
+
+const MAX_BUFFERED_CIPHERTEXT = 16 * 1024 * 1024
+type CipherSource = { raw_url: string; raw_url_headers?: Record<string, string> }
 
 export interface CryptAddition {
   remote_path: string
@@ -36,6 +41,7 @@ export class CryptDriver implements StorageDriver {
   private cipher: CryptCipher | null = null
   private remoteDriver: StorageDriver | null = null
   private remoteRoot = "/"
+  private trustedHosts = getTrustedHosts(null)
   private suffix: string
 
   constructor(addition: CryptAddition) {
@@ -51,7 +57,7 @@ export class CryptDriver implements StorageDriver {
       )
     }
     // 动态 import，避免与 internal/op/storage.ts 的循环依赖
-    const { resolvePath } = await import("../../internal/model/db")
+    const { getEnvCtx, resolvePath } = await import("../../internal/model/db")
     const { getDriver } = await import("../../internal/op/storage")
     const resolved = await resolvePath(this.addition.remote_path || "/")
     if (resolved.isVirtual || !resolved.storage) {
@@ -60,6 +66,7 @@ export class CryptDriver implements StorageDriver {
       )
     }
     this.remoteRoot = resolved.physical || "/"
+    this.trustedHosts = getTrustedHosts(resolved.storage.addition, getEnvCtx())
     this.remoteDriver = await getDriver(
       resolved.storage.driver,
       resolved.storage,
@@ -284,13 +291,14 @@ export class CryptDriver implements StorageDriver {
     if (!item.raw_url) {
       throw new Error("[Crypt] 底层驱动未返回下载链接，无法解密下载")
     }
+    const source: CipherSource = { raw_url: item.raw_url, raw_url_headers: item.raw_url_headers }
     const encryptedSize = Number(item.size) || 0
     const plainSize =
       encryptedSize > FILE_HEADER_SIZE
         ? this.cipher!.decryptedSize(encryptedSize)
         : 0
     if (plainSize <= 0) {
-      return this.createBufferedReadStream(item.raw_url, range)
+      return this.createBufferedReadStream(source, range)
     }
 
     const start = Math.max(0, Math.min(range?.start ?? 0, plainSize - 1))
@@ -321,17 +329,22 @@ export class CryptDriver implements StorageDriver {
     let reader: ReadableStreamDefaultReader<Uint8Array>
     let skip = 0
     if (firstBlock === 0) {
-      const opened = await this.openCipherStream(item.raw_url, 0, blocksEnd)
+      const opened = await this.openCipherStream(source, 0, blocksEnd)
       reader = opened.reader
       skip = opened.skip
-      const head = await this.readExact(reader, skip, FILE_HEADER_SIZE)
-      fileNonce = this.parseHeader(head.bytes)
-      initial = head.rest
+      try {
+        const head = await this.readExact(reader, skip, FILE_HEADER_SIZE)
+        fileNonce = this.parseHeader(head.bytes)
+        initial = head.rest
+      } catch (error) {
+        await reader.cancel().catch(() => {})
+        throw error
+      }
       skip = 0
     } else {
-      fileNonce = await this.fetchHeader(item.raw_url)
+      fileNonce = await this.fetchHeader(source)
       const opened = await this.openCipherStream(
-        item.raw_url,
+        source,
         blocksStart,
         blocksEnd,
       )
@@ -351,12 +364,14 @@ export class CryptDriver implements StorageDriver {
     )
     return new ReadableStream<Uint8Array>({
       async pull(controller) {
-        const { value, done } = await generator.next()
-        if (done) {
-          controller.close()
-          return
+        try {
+          const { value, done } = await generator.next()
+          if (done) controller.close()
+          else if (value.length) controller.enqueue(value)
+        } catch (error) {
+          await reader.cancel().catch(() => {})
+          throw error
         }
-        if (value && value.length) controller.enqueue(value)
       },
       async cancel() {
         try {
@@ -368,14 +383,15 @@ export class CryptDriver implements StorageDriver {
 
   /** 旧路径：整份拉取后一次性解密（仅在密文大小未知时使用） */
   private async createBufferedReadStream(
-    rawUrl: string,
+    source: CipherSource,
     range?: { start: number; end: number },
   ): Promise<ReadableStream<Uint8Array>> {
-    const resp = await fetch(rawUrl)
-    if (!resp.ok) {
+    const resp = await this.fetchCipher(source)
+    if (!resp.ok || !resp.body) {
+      await resp.body?.cancel().catch(() => {})
       throw new Error(`[Crypt] 底层下载失败: HTTP ${resp.status}`)
     }
-    const buf = new Uint8Array(await resp.arrayBuffer())
+    const buf = await streamToBuffer(resp.body, MAX_BUFFERED_CIPHERTEXT)
     const plain = await this.cipher!.decrypt(buf)
     const start = range?.start ?? 0
     const end = range?.end ?? plain.length - 1
@@ -401,17 +417,23 @@ export class CryptDriver implements StorageDriver {
     return header.slice(FILE_MAGIC_SIZE, FILE_HEADER_SIZE)
   }
 
-  private async fetchHeader(rawUrl: string): Promise<Uint8Array> {
-    const opened = await this.openCipherStream(rawUrl, 0, FILE_HEADER_SIZE - 1)
-    const head = await this.readExact(
-      opened.reader,
-      opened.skip,
-      FILE_HEADER_SIZE,
-    )
+  private async fetchHeader(source: CipherSource): Promise<Uint8Array> {
+    const opened = await this.openCipherStream(source, 0, FILE_HEADER_SIZE - 1)
     try {
-      await opened.reader.cancel()
-    } catch {}
-    return this.parseHeader(head.bytes)
+      const head = await this.readExact(opened.reader, opened.skip, FILE_HEADER_SIZE)
+      return this.parseHeader(head.bytes)
+    } finally {
+      await opened.reader.cancel().catch(() => {})
+    }
+  }
+
+  private fetchCipher(source: CipherSource, range?: string): Promise<Response> {
+    const headers = new Headers(source.raw_url_headers)
+    if (range) headers.set("Range", range)
+    return fetchCheckedDownload(source.raw_url, {
+      headers,
+      signal: AbortSignal.timeout(120_000),
+    }, "Crypt download", this.trustedHosts)
   }
 
   /**
@@ -420,17 +442,16 @@ export class CryptDriver implements StorageDriver {
    * 是整个 start，206 时按 Content-Range 校正。
    */
   private async openCipherStream(
-    rawUrl: string,
+    source: CipherSource,
     start: number,
     end: number,
   ): Promise<{
     reader: ReadableStreamDefaultReader<Uint8Array>
     skip: number
   }> {
-    const res = await fetch(rawUrl, {
-      headers: { Range: `bytes=${start}-${end}` },
-    })
+    const res = await this.fetchCipher(source, `bytes=${start}-${end}`)
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
       throw new Error(`[Crypt] 底层下载失败: HTTP ${res.status}`)
     }
     if (!res.body) throw new Error("[Crypt] 底层响应没有正文")
@@ -439,8 +460,16 @@ export class CryptDriver implements StorageDriver {
       const m = (res.headers.get("content-range") || "").match(
         /^bytes\s+(\d+)-/,
       )
-      const actualStart = m ? parseInt(m[1], 10) : start
-      skip = actualStart <= start ? start - actualStart : 0
+      const actualStart = m ? Number(m[1]) : NaN
+      if (!Number.isSafeInteger(actualStart) || actualStart > start) {
+        await res.body.cancel().catch(() => {})
+        throw new Error("[Crypt] 底层响应的 Content-Range 无效")
+      }
+      skip = start - actualStart
+    }
+    if (skip > MAX_BUFFERED_CIPHERTEXT) {
+      await res.body.cancel().catch(() => {})
+      throw new Error("[Crypt] 底层服务未返回请求的范围")
     }
     return { reader: res.body.getReader(), skip }
   }
@@ -531,7 +560,7 @@ export class CryptDriver implements StorageDriver {
       if (localEnd >= localStart) {
         yield plain.subarray(localStart, localEnd + 1)
       }
-      buf = new Uint8Array(rest)
+      buf = rest
       incrementNonce(nonce)
       blockIndex++
     }

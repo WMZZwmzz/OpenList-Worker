@@ -142,10 +142,11 @@ export async function resolveShare(
   if (share.disabled) return { ok: false, error: "share has been disabled" }
   // A-62：创建者被禁用或已失去分享权限后，旧分享必须立即失效。
   // 对齐 Go SharingDB.Usable() 的 CanShare 校验。
-  if (share.creator) {
-    const creator = (db.users || []).find(
-      (u: any) => u.username === share.creator,
-    )
+  const creatorId = Number(share.creator_id) || 0
+  const creator = (db.users || []).find((user: any) =>
+    creatorId ? Number(user.id) === creatorId : share.creator && user.username === share.creator,
+  )
+  if (creatorId || share.creator) {
     if (!creator || creator.disabled) {
       return { ok: false, error: "share creator is unavailable" }
     }
@@ -235,9 +236,6 @@ export async function resolveShare(
    * 管理员（base_path="/"）不受影响。
    */
   const withinCreatorRoot = (p: string): boolean => {
-    const creator = (db.users || []).find(
-      (u: any) => u.username === share.creator,
-    )
     const base = String(creator?.base_path || "/").trim()
     if (!base || base === "/") return true
     const canonicalBase = canonicalVirtualPath(base)

@@ -1,7 +1,7 @@
 /**
  * DELETE /kv-delete?key=xxx
  *
- * 删除 KV 键。需通过鉴权（内部调用标识 或 管理员 JWT）。
+ * 删除 KV 键。需通过 KV 服务鉴权。
  */
 import { authorize, deny, json, kvMissing, resolveKv } from "../_kv-proxy.js"
 

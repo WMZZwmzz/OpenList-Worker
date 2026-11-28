@@ -1,5 +1,6 @@
 import { Hono } from "hono"
 import { getDb, saveDb } from "../internal/model/db"
+import { allocateUserId, retireUserId } from "../internal/model/user-id"
 import {
   authUserFromReq,
   generateRandomPassword as generateTempPassword,
@@ -10,6 +11,7 @@ import { listUserSshKeys, deleteUserSshKey } from "../internal/op/sshkey"
 import { bumpTokenEpoch } from "../pkg/permission"
 
 export const userRouter = new Hono()
+
 
 // GET /api/admin/user/list
 userRouter.get("/list", async (c) => {
@@ -107,11 +109,7 @@ userRouter.post("/create", async (c) => {
     )
   }
 
-  const maxId = db.users.reduce(
-    (max: number, u: any) => Math.max(max, u.id || 0),
-    0,
-  )
-  const newId = maxId + 1
+  const newId = await allocateUserId(db, c.env)
 
   // N-2：空密码不能建号。
   //
@@ -180,6 +178,12 @@ userRouter.post("/update", async (c) => {
         400,
       )
     }
+    for (const share of db.shares || []) {
+      if (Number(share.creator_id) === id || (!share.creator_id && share.creator === user.username)) {
+        share.creator_id = id
+        share.creator = body.username
+      }
+    }
     user.username = body.username
   }
 
@@ -246,6 +250,15 @@ const deleteUserHandler = async (c: any) => {
     )
   }
 
+  if (!(await retireUserId(c.env, id))) {
+    return c.json({ code: 503, message: "Unable to retire user ID", data: null }, 503)
+  }
+  for (const share of db.shares || []) {
+    if (Number(share.creator_id) === id || (!share.creator_id && share.creator === target.username)) {
+      share.creator_id = id
+      share.disabled = true
+    }
+  }
   db.users = db.users.filter((u: any) => u.id !== id)
   await saveDb(db, c.env)
 

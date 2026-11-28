@@ -88,6 +88,25 @@ test("F-059: an already-aborted signal rejects without waiting for the timeout",
   })
 })
 
+test("buffered HTTP cancels the response as soon as received bytes exceed the limit", async (t) => {
+  let cancelled = false
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(6)) },
+    cancel() { cancelled = true },
+  }), { headers: { "content-length": "3" } }))
+  await assert.rejects(get("https://example.com/", { maxResponseBytes: 4 }), /byte limit/)
+  assert.equal(cancelled, true)
+})
+
+test("buffered HTTP keeps its timeout active while reading the response", async (t) => {
+  t.mock.method(globalThis, "fetch", async (_url: string, init: { signal: AbortSignal }) => new Response(new ReadableStream({
+    start(controller) {
+      init.signal.addEventListener("abort", () => controller.error(init.signal.reason), { once: true })
+    },
+  })))
+  await assert.rejects(get("https://example.com/", { timeout: 25 }), /abort/i)
+})
+
 test("F-059: requests without a caller signal keep working (timeout-only)", async () => {
   await withFakeFetch(async ({ signal }) => {
     const controller = new AbortController()

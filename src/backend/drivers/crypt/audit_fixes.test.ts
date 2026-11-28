@@ -103,7 +103,7 @@ test("F-465: 无同名目录时，加密文件仍按 suffix 操作", async () =>
 function rangeFetch(ciphertext: Uint8Array, ignoreRange = false) {
   const requests: Array<string | null> = []
   globalThis.fetch = (async (_input: any, init: any) => {
-    const range = (init?.headers?.Range as string | undefined) || null
+    const range = new Headers(init?.headers).get("range")
     requests.push(range)
     if (!range || ignoreRange) {
       return new Response(ciphertext as any, {
@@ -144,6 +144,7 @@ async function streamFixture() {
   const remote = fakeRemote({ files: { "/big.bin.bin": ciphertext.length } })
   const driver = await makeDriver(remote)
   // get() 返回 raw_url（fakeRemote 已带）
+  ;(driver as any).trustedHosts = new Set(["backend.example"])
   return { driver, plain, ciphertext }
 }
 

@@ -17,6 +17,7 @@
  *   new_sqlite_classes = ["OpenListDB"]
  */
 import type { Driver } from "../types"
+import { sqliteKvCompareAndSet } from "../schema"
 
 /**
  * 判断对象是否具备 Durable Object 命名空间接口形态。
@@ -92,6 +93,13 @@ export const doDriver: Driver = {
     const stub = getStub(env)
     if (!stub) throw new Error("DO binding not found")
     await stub.kvDelete(key)
+  },
+
+  async compareAndSet(key, expected, value, env) {
+    if (expected === null && value === null) return (await doDriver.get(key, env)) === null
+    const { sql, params } = sqliteKvCompareAndSet(key, expected, value)
+    const rows = await doDriver.query!(sql, params, env)
+    return rows.length === 1
   },
 
   async list(prefix: string, env?: any): Promise<string[]> {

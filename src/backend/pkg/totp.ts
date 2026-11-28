@@ -209,13 +209,13 @@ function verifyHotpWindow(
   secretBytes: Uint8Array,
   token: string,
   counter: number,
-): boolean {
+): number | null {
   for (let offset = -TOTP_WINDOW; offset <= TOTP_WINDOW; offset++) {
     const candidate = counter + offset
     if (candidate < 0) continue
-    if (timingSafeEqual(hotp(secretBytes, candidate), token)) return true
+    if (timingSafeEqual(hotp(secretBytes, candidate), token)) return candidate
   }
-  return false
+  return null
 }
 
 /** WebCrypto HMAC-SHA1 路径（异步）。不可用/失败时返回 null，由调用方回退。 */
@@ -223,9 +223,9 @@ async function verifyHotpWindowWebCrypto(
   secretBytes: Uint8Array,
   token: string,
   counter: number,
-): Promise<boolean | null> {
+): Promise<number | null | undefined> {
   const subtle = (globalThis as any).crypto?.subtle
-  if (!subtle) return null
+  if (!subtle) return undefined
   try {
     const key = await subtle.importKey(
       "raw",
@@ -240,12 +240,12 @@ async function verifyHotpWindowWebCrypto(
       const sig = new Uint8Array(
         await subtle.sign("HMAC", key, counterBytes(candidate)),
       )
-      if (timingSafeEqual(truncateToCode(sig), token)) return true
+      if (timingSafeEqual(truncateToCode(sig), token)) return candidate
     }
-    return false
+    return null
   } catch {
     // subtle 存在但不可用（某些边缘运行时限制）：交给纯 JS 路径
-    return null
+    return undefined
   }
 }
 
@@ -894,7 +894,7 @@ export function verifyTOTPToken(token: string, secret: string): boolean {
       console.error("[TOTP] Invalid Base32 secret")
       return false
     }
-    return verifyHotpWindow(secretBytes, normalized, currentCounter())
+    return verifyHotpWindow(secretBytes, normalized, currentCounter()) !== null
   } catch (err) {
     console.error("[TOTP] Verification error:", err)
     return false
@@ -997,12 +997,16 @@ export function generateTotpCode(secret: string): string {
  * 不可用时回退到纯 JS 实现；两条路径对同一 (secret, counter) 输出一致。
  */
 export async function verifyTotpCode(secret: string, code: string): Promise<boolean> {
+  return (await matchedTotpStep(secret, code)) !== null
+}
+
+export async function matchedTotpStep(secret: string, code: string): Promise<number | null> {
   const normalized = normalizeToken(code)
-  if (!normalized) return false
+  if (!normalized) return null
   const secretBytes = base32Decode(secret)
   if (!secretBytes) {
     console.error("[TOTP] Invalid Base32 secret")
-    return false
+    return null
   }
   const counter = currentCounter()
   const viaWebCrypto = await verifyHotpWindowWebCrypto(
@@ -1010,7 +1014,7 @@ export async function verifyTotpCode(secret: string, code: string): Promise<bool
     normalized,
     counter,
   )
-  if (viaWebCrypto !== null) return viaWebCrypto
+  if (viaWebCrypto !== undefined) return viaWebCrypto
   return verifyHotpWindow(secretBytes, normalized, counter)
 }
 

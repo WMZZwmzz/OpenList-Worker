@@ -7,11 +7,8 @@
  * 产物来源优先级（高 -> 低）：
  *   1. FRONTEND_DIST 环境变量：已构建好的 dist 目录路径（最快，CI 缓存场景）
  *   2. FRONTEND_REPO 环境变量：本地官方前端仓库路径（自动 install + build）
- *   3. 同级目录 ../OpenList-Frontend（monorepo 布局，自动探测，自动 install + build）
- *   4. 默认：下载 npm 上【已发布】且兼容 Worker 初始化协议的 dist（版本取
- *      registry 的 latest，可用 FRONTEND_VERSION 固定）
- *   5. 发布版尚未包含 Worker 初始化协议，或 FRONTEND_BUILD_FROM_SOURCE=1：
- *      从 Git 克隆前端 main 分支并现构建
+ *   3. 默认：下载固定版本及摘要的 npm 发布产物
+ *   4. FRONTEND_BUILD_FROM_SOURCE=1：以 FRONTEND_GIT_SHA 指定的提交构建
  *
  * 为什么默认取「已发布 dist」而不是「克隆 main 现构建」：
  *   前端产物是内容哈希文件名（/assets/index-XXXX.js），而 CDN（jsdelivr /
@@ -25,19 +22,17 @@
  *
  * 已发布包可能落后于 Worker 后端。只有同时包含 /public/init_status 与 /@init
  * 的产物才可使用；否则全新部署会只请求会被 503 拦截的 /public/settings，既不
- * 显示初始化向导也无法创建管理员。遇到这种版本会自动改为构建前端 main。
+ * 显示初始化向导也无法创建管理员。遇到这种版本时必须显式选择兼容版本或源码提交。
  *
  * 用法：
  *   FRONTEND_DIST=/path/to/dist node scripts/fetch-frontend.mjs
  *   FRONTEND_REPO=../OpenList-Frontend node scripts/fetch-frontend.mjs
- *   FRONTEND_VERSION=4.2.6 node scripts/fetch-frontend.mjs
- *   FRONTEND_BUILD_FROM_SOURCE=1 node scripts/fetch-frontend.mjs
- *   FRONTEND_GIT_SHA=<40位commit> node scripts/fetch-frontend.mjs   # 源码构建固定 commit
+ *   FRONTEND_VERSION=4.2.10 node scripts/fetch-frontend.mjs
+ *   FRONTEND_BUILD_FROM_SOURCE=1 FRONTEND_GIT_SHA=<40位commit> node scripts/fetch-frontend.mjs
  *   node scripts/fetch-frontend.mjs
  *
- * 完整性（详见「下载物完整性校验」一节）：npm tarball 用 registry 的
- * dist.integrity/shasum，i18n 用 GitHub Release asset.digest；都可用
- * FRONTEND_SHA512 / I18N_SHA256 显式固定，拿不到锚点即中断（ALLOW_UNVERIFIED=1 降级）。
+ * npm tarball 的 SHA-512 由本仓库或 FRONTEND_SHA512 固定。
+ * i18n 通过 GitHub Release asset.digest 或 I18N_SHA256 验证。
  */
 
 import { execSync, execFileSync } from "node:child_process"
@@ -80,8 +75,6 @@ const THEME_COLOR_RGB = "24 144 255"
 const OFFICIAL_REPO_URL =
   process.env.FRONTEND_GIT_URL ||
   "https://github.com/OpenListTeam/OpenList-Frontend.git"
-const OFFICIAL_REPO_REF = process.env.FRONTEND_GIT_REF || "main"
-// 源码构建固定到不可变 commit（生产/CI 建议设置）。留空则按浮动分支克隆并告警。
 const OFFICIAL_REPO_SHA = (process.env.FRONTEND_GIT_SHA || "").trim()
 
 // 已发布 dist 的来源（默认路径）。ASSET_URLS 指向的 CDN 提供的正是这份 npm
@@ -90,6 +83,9 @@ const REGISTRY_URL =
   process.env.FRONTEND_REGISTRY || "https://registry.npmjs.org"
 const PKG_NAME =
   process.env.FRONTEND_PKG || "@openlist-frontend/openlist-frontend"
+const DEFAULT_FRONTEND_VERSION = "4.2.10"
+const DEFAULT_FRONTEND_SHA512 =
+  "sha512-GryYDMDngoHPzY2+F9z6Yc7vXfUCJYt7UOs7ueCs3X7zN2nUTon19oMi/4yb7N4WGB5wKEQuIbQmoFBCeXR7sw=="
 
 // 多语言翻译包：官方前端仓库不提交非英文翻译（由 Crowdin 维护），随 release 发布。
 // 直接 pnpm build 只会得到英文界面，因此 CF/EO 构建时需在此拉取后再构建。
@@ -142,24 +138,10 @@ function runPm(file, args, opts = {}) {
   )
 }
 
-/**
- * 即便走 argv，以 `-` 开头的值仍会被 git/curl 当成选项解析（例如
- * `FRONTEND_GIT_REF=--upload-pack=...`），所以外部传入的 ref/url 还要过白名单。
- */
-function assertSafeGitRef(ref) {
-  if (
-    typeof ref !== "string" ||
-    ref.startsWith("-") ||
-    !/^[A-Za-z0-9._/-]{1,200}$/.test(ref)
-  ) {
-    throw new Error(`unsafe FRONTEND_GIT_REF: ${JSON.stringify(ref)}`)
-  }
-}
-
 /** 只接受 hex commit，排除一切可被 git 解析成 ref/选项的写法 */
 function assertSafeGitSha(sha) {
-  if (typeof sha !== "string" || !/^[0-9a-f]{7,40}$/i.test(sha)) {
-    throw new Error(`unsafe FRONTEND_GIT_SHA: ${JSON.stringify(sha)}`)
+  if (!/^[0-9a-f]{40}$/i.test(sha)) {
+    throw new Error("FRONTEND_BUILD_FROM_SOURCE requires a full FRONTEND_GIT_SHA")
   }
 }
 
@@ -712,7 +694,7 @@ async function buildLocalRepo(repo) {
 /**
  * 下载 npm 上【已发布】的前端 dist。
  *
- * 版本取 FRONTEND_VERSION，未设置时取 registry 的 latest dist-tag。tarball 里
+ * 版本取 FRONTEND_VERSION，未设置时使用仓库指定版本。tarball 里
  * 只解出 package/dist 与 package/package.json —— 后者供 stampFrontendVersion
  * 读出真实发布版本号（解出 LICENSE/README 没有意义）。
  *
@@ -730,12 +712,12 @@ async function fetchPublishedDist() {
     throw new Error(`registry metadata request failed: HTTP ${res.status}`)
   }
   const meta = await res.json()
-  const version = process.env.FRONTEND_VERSION || meta?.["dist-tags"]?.latest
-  if (!version) {
-    throw new Error(
-      `cannot determine version: no dist-tags.latest for ${PKG_NAME}`,
-    )
-  }
+  const version = process.env.FRONTEND_VERSION || DEFAULT_FRONTEND_VERSION
+  const bundledArtifact = PKG_NAME === "@openlist-frontend/openlist-frontend" &&
+    version === DEFAULT_FRONTEND_VERSION
+  const digest = process.env.FRONTEND_SHA512 ||
+    (bundledArtifact ? DEFAULT_FRONTEND_SHA512 : "")
+  if (!digest) throw new Error("FRONTEND_SHA512 is required for a custom frontend package or version")
   const tarball = meta?.versions?.[version]?.dist?.tarball
   if (!tarball) {
     throw new Error(`version ${version} is not published for ${PKG_NAME}`)
@@ -748,19 +730,9 @@ async function fetchPublishedDist() {
     // tarball 地址来自 registry 响应，属于外部输入：走 argv + 协议白名单
     assertHttpUrl(tarball, "registry tarball URL")
     runArgv("curl", ["-fL", "--retry", "3", "-o", tgz, tarball])
-    // 解包前校验摘要：锚点取同一次元数据响应的 dist.integrity(SRI)/dist.shasum，
-    // 也可用 FRONTEND_SHA512 显式固定（CI 里把版本与摘要一起钉死）。
-    const distMeta = meta?.versions?.[version]?.dist || {}
     verifyOrThrow(
       tgz,
-      [
-        {
-          algo: "sha512",
-          kind: "hex-or-sri",
-          value: process.env.FRONTEND_SHA512 || distMeta.integrity,
-        },
-        { algo: "sha1", kind: "hex", value: distMeta.shasum },
-      ],
+      [{ algo: "sha512", kind: "hex-or-sri", value: digest }],
       `${PKG_NAME}@${version} tarball`,
     )
     // 以 tmp 为 cwd、用相对路径解包：Windows 上 tar 会把 "C:\\..." 里的盘符冒号
@@ -769,13 +741,9 @@ async function fetchPublishedDist() {
     const src = path.join(tmp, "package", "dist")
     requireDist(src)
     if (!supportsWorkerSetup(src)) {
-      console.warn(
-        `  Published frontend ${version} lacks the Worker setup protocol; building ${OFFICIAL_REPO_REF} instead`,
-      )
-      return false
+      throw new Error(`Published frontend ${version} lacks the Worker setup protocol`)
     }
     replaceDist(src)
-    return true
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -800,75 +768,24 @@ async function main() {
     return
   }
 
-  // 3. 同级目录 ../OpenList-Frontend（monorepo 布局，自动探测）
-  const siblingRepo = path.resolve(ROOT, "..", "OpenList-Frontend")
-  if (fs.existsSync(path.join(siblingRepo, "package.json"))) {
-    console.log(`  Detected sibling official frontend repo: ${siblingRepo}`)
-    await buildLocalRepo(siblingRepo)
+  if (process.env.FRONTEND_BUILD_FROM_SOURCE !== "1") {
+    await fetchPublishedDist()
     return
   }
 
-  // 4. 下载 npm 上已发布且兼容 Worker 初始化协议的 dist（默认）
-  //    从 main 现构建的产物哈希与 CDN 不一致，会让路径 A 失效、npmmirror 之类的
-  //    镜像完全不可用（详见文件头），故默认改为取已发布产物。
-  if (process.env.FRONTEND_BUILD_FROM_SOURCE !== "1") {
-    if (await fetchPublishedDist()) return
-  }
-
-  // 5. 从 Git 克隆并构建（显式要求源码构建，或发布版尚未兼容 Worker）
+  assertSafeGitSha(OFFICIAL_REPO_SHA)
+  assertSafeGitUrl(OFFICIAL_REPO_URL)
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openlist-frontend-"))
-  console.log(
-    `  Cloning official frontend: ${OFFICIAL_REPO_URL}#${OFFICIAL_REPO_REF}` +
-      (OFFICIAL_REPO_SHA ? `@${OFFICIAL_REPO_SHA}` : " (未固定 commit)"),
-  )
+  console.log(`  Cloning official frontend: ${OFFICIAL_REPO_URL}@${OFFICIAL_REPO_SHA}`)
   try {
-    // -c core.autocrlf=false：禁用克隆端的换行符转换。Windows 上 autocrlf
-    // 会把前端源码（含 index.html）检出为 CRLF，改变 vite 构建出的
-    // dist/index.html 内容，进而导致产物哈希跨平台不一致。
-    // REF/URL 来自环境变量：先做字符集白名单（挡掉以 - 开头的 git 选项注入），
-    // 再以 argv 交给 git（挡掉 shell 展开）。
-    assertSafeGitRef(OFFICIAL_REPO_REF)
-    assertSafeGitUrl(OFFICIAL_REPO_URL)
-    if (OFFICIAL_REPO_SHA) {
-      // 固定到不可变 commit：先只取该 SHA（不触碰工作区），核对 HEAD 后再检出，
-      // 保证 install 的 postinstall 钩子跑的就是被审过的那份源码。
-      assertSafeGitSha(OFFICIAL_REPO_SHA)
-      runArgv("git", ["init", "-q", tmp])
-      runArgv("git", ["-C", tmp, "remote", "add", "origin", OFFICIAL_REPO_URL])
-      runArgv("git", ["-C", tmp, "fetch", "--depth", "1", "origin", OFFICIAL_REPO_SHA])
-      const fetched = captureArgv("git", ["-C", tmp, "rev-parse", "FETCH_HEAD"]).trim()
-      if (fetched.toLowerCase() !== OFFICIAL_REPO_SHA.toLowerCase()) {
-        throw new Error(
-          `[fetch-frontend] FRONTEND_GIT_SHA 与实际取到的 commit 不一致（期望 ${OFFICIAL_REPO_SHA}，FETCH_HEAD ${fetched}）`,
-        )
-      }
-      runArgv("git", [
-        "-C",
-        tmp,
-        "-c",
-        "core.autocrlf=false",
-        "checkout",
-        "--detach",
-        OFFICIAL_REPO_SHA,
-      ])
-    } else {
-      // 浮动分支：上游随时可推入任意代码，且 install 会执行其依赖的构建脚本。
-      // CI/生产构建应设 FRONTEND_GIT_SHA 固定；这里只提示，不静默。
-      console.warn(
-        "  [fetch-frontend] 警告：源码构建未固定 commit（FRONTEND_GIT_SHA 为空），本次构建不可复现",
-      )
-      runArgv("git", [
-        "-c",
-        "core.autocrlf=false",
-        "clone",
-        "--depth",
-        "1",
-        "--branch",
-        OFFICIAL_REPO_REF,
-        OFFICIAL_REPO_URL,
-        tmp,
-      ])
+    runArgv("git", ["init", "-q", tmp])
+    runArgv("git", ["-C", tmp, "remote", "add", "origin", OFFICIAL_REPO_URL])
+    runArgv("git", ["-C", tmp, "fetch", "--depth", "1", "origin", OFFICIAL_REPO_SHA])
+    const fetched = captureArgv("git", ["-C", tmp, "rev-parse", "FETCH_HEAD"]).trim()
+    if (fetched.toLowerCase() !== OFFICIAL_REPO_SHA.toLowerCase()) {
+      throw new Error(`Frontend commit mismatch: expected ${OFFICIAL_REPO_SHA}, got ${fetched}`)
     }
+    runArgv("git", ["-C", tmp, "-c", "core.autocrlf=false", "checkout", "--detach", OFFICIAL_REPO_SHA])
     await buildLocalRepo(tmp)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

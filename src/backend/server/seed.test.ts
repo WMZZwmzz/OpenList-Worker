@@ -352,7 +352,7 @@ test("seed update removes files and reports share validity", async () => {
     method: "POST",
     headers: { Authorization: ADMIN_TOKEN, "Content-Type": "application/json" },
     body: JSON.stringify({ seed, remove_files: ["second.txt"] }),
-  }, env)
+  }, { ...env, SEED_SOURCE_ALLOWED_HOSTS: "files.example" })
   assert.equal(response.status, 200)
   const data = await response.json() as any
   assert.equal(data.data.seed.files.length, 1)

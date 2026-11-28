@@ -47,6 +47,7 @@ test("EO/ESA Blob + map：全新空存储的首次初始化必须成功", async 
   const env: any = {
     DB_DRIVER: "blob",
     DB_FORMAT: "map",
+    SETUP_TOKEN: "test-setup-token",
     JWT_SECRET: "0123456789abcdef0123456789abcdef",
     ESA_BLOB: fakeBlob(),
   }
@@ -55,7 +56,7 @@ test("EO/ESA Blob + map：全新空存储的首次初始化必须成功", async 
     "/api/public/init/setup",
     {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-setup-token": "test-setup-token" },
       body: JSON.stringify({ username: "admin", password: "admin1234" }),
     } as any,
     env,

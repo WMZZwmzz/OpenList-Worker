@@ -26,6 +26,7 @@ import { ssoRouter } from "./sso"
 import { webauthnRouter } from "./webauthn"
 import { updatePwdHandler } from "./user"
 import { clientIpFromContext } from "../pkg/client-ip"
+import { readRequestBodyWithinLimit } from "../pkg/upload-limit"
 import {
   mediaAdminRouter,
   mediaPublicRouter,
@@ -186,8 +187,13 @@ async function readJsonBody(c: Context): Promise<BodyReadResult> {
   }
 
   let text: string
+  let actual: number
   try {
-    text = await c.req.text()
+    const body = await readRequestBodyWithinLimit(c, 2 * 1024 * 1024)
+    if (!body.ok) return { ok: false, reason: "limit", declared }
+    actual = body.buffer.byteLength
+    text = new TextDecoder().decode(body.buffer)
+    Object.assign(c.req.bodyCache, { text: Promise.resolve(text) })
   } catch (err) {
     const message = (err as Error)?.message ?? String(err)
     return { ok: false, reason: `read-failed:${message}`, declared }
@@ -200,11 +206,8 @@ async function readJsonBody(c: Context): Promise<BodyReadResult> {
   const encoding = (
     c.req.header("content-encoding") || "identity"
   ).toLowerCase()
-  if (declared > 0 && encoding === "identity" && declared > text.length) {
-    const actual = text ? new TextEncoder().encode(text).byteLength : 0
-    if (actual < declared) {
-      return { ok: false, reason: `truncated:${actual}/${declared}`, declared }
-    }
+  if (declared > 0 && encoding === "identity" && actual < declared) {
+    return { ok: false, reason: `truncated:${actual}/${declared}`, declared }
   }
 
   return { ok: true, text }
@@ -218,8 +221,11 @@ async function jsonBodyGuard(c: Context, next: () => Promise<void>) {
     .toLowerCase()
     .includes("application/json")
 
-  if (!isMutable || !isJson || !path.startsWith("/api")) {
+  if (!isMutable || !path.startsWith("/api/")) {
     return next()
+  }
+  if (method === "PUT" && ["/api/fs/put", "/api/fs/form", "/api/fs/multipart/chunk"].includes(path)) {
+    return next() // These endpoints enforce their upload limits while streaming.
   }
 
   // 显式跳过的路径：/api/task/*（EdgeOne Schedules 定时调度通道）。
@@ -230,12 +236,29 @@ async function jsonBodyGuard(c: Context, next: () => Promise<void>) {
     return next()
   }
 
+  if (!isJson) {
+    if (!c.req.raw.body) return next()
+    const multipart = c.req.header("content-type")?.toLowerCase().startsWith("multipart/form-data")
+    const limit = (multipart ? 10 : 2) * 1024 * 1024
+    try {
+      const body = await readRequestBodyWithinLimit(c, limit)
+      if (!body.ok) return c.json({ code: 413, message: "Request body too large", data: null }, 413)
+      Object.assign(c.req.bodyCache, { arrayBuffer: Promise.resolve(body.buffer.buffer) })
+    } catch {
+      return c.json({ code: 503, message: BODY_RETRY_MESSAGE, data: null }, 503)
+    }
+    return next()
+  }
+
   // 诊断快照必须在读取之前取：读过之后 bodyUsed 恒为 true，日志会失真。
   const hadBody = !!c.req.raw.body
   const wasUsedBeforeRead = c.req.raw.bodyUsed
 
   const body = await readJsonBody(c)
   if (!body.ok) {
+    if (body.reason === "limit") {
+      return c.json({ code: 413, message: "JSON body exceeds 2 MiB", data: null }, 413)
+    }
     // 平台丢包/截断：留一条可上报腾讯云的结构化证据（body 是否存在、
     // 声明长度与实际长度是否一致、读取前是否已被消费），否则永远只能"推测"。
     console.warn(
@@ -282,11 +305,9 @@ async function jsonBodyGuard(c: Context, next: () => Promise<void>) {
 }
 
 export function setupRouter(app: Hono) {
-  // JSON 请求体校验：在所有业务中间件之前，尽早拒绝空/损坏 body
-  app.use("*", jsonBodyGuard)
-
   // 限流：读取管理后台 ip_limit / traffic_limit 设置，尽力而为
   app.use("*", rateLimitMiddleware)
+  app.use("*", jsonBodyGuard)
 
   // 审计日志：记录所有状态修改操作 (添加日期: 2026-09-05)
   app.use("*", async (c, next) => {
@@ -299,10 +320,12 @@ export function setupRouter(app: Hono) {
     await next()
     c.res.headers.set("X-Frame-Options", "DENY")
     c.res.headers.set("X-Content-Type-Options", "nosniff")
-    c.res.headers.set(
-      "Content-Security-Policy",
-      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'",
-    )
+    if (!c.res.headers.has("Content-Security-Policy")) {
+      c.res.headers.set(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'",
+      )
+    }
     c.res.headers.set(
       "Strict-Transport-Security",
       "max-age=31536000; includeSubDomains",

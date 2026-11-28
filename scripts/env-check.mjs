@@ -77,7 +77,7 @@ await probe("serverless / 无存储", {
   __requestOrigin: "https://x.edgeone.cool",
 })
 
-await probe("kv 代理 / 缺 JWT_SECRET", {
+await probe("kv 代理 / 缺 EO_KV_PROXY_SECRET", {
   DB_FORMAT: "key",
   DB_DRIVER: "kv",
   __requestOrigin: "https://x.edgeone.cool",

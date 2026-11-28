@@ -1,5 +1,6 @@
 import { Hono } from "hono"
 import { getDb } from "../internal/model/db"
+import { streamToBuffer } from "../pkg/stream"
 
 /**
  * 品牌资源 + CDN 静态资源路由。
@@ -86,7 +87,20 @@ const cdnHtmlCache = new Map<string, { html: string; ts: number }>()
 
 /** 读取 ASSET_URLS 原文（env 优先，便于本地/Node 环境回退 process.env）。 */
 function rawAssetUrls(env: any): string {
-  return String(env?.ASSET_URLS || process.env?.ASSET_URLS || "")
+  return String(env?.ASSET_URLS || (typeof process !== "undefined" ? process.env?.ASSET_URLS : "") || "")
+}
+
+function parseAssetBase(value: string): URL | null {
+  try {
+    const url = new URL(value)
+    const validHost = /^(?:[a-z0-9.-]+|\[[a-f0-9:.]+\])$/i.test(url.hostname)
+    if (url.protocol === "https:" && validHost && !url.username && !url.password && !url.search && !url.hash) return url
+  } catch {}
+  return null
+}
+
+export function assetCspOrigin(env: any): string {
+  return parseAssetBase(rawAssetUrls(env))?.origin ?? ""
 }
 
 /**
@@ -235,8 +249,8 @@ export async function cdnAssetRedirect(
   if (!m || !CDN_REDIRECT_FOLDERS.includes(m[1])) return ""
   // 优先复用 HTML 那次解析结果；冷启动直接命中资源时退回按 env 解析
   const cdn = resolvedCdnCache.get(raw) || (await resolveCdnUrl(env))
-  if (!cdn || !/^https?:\/\//i.test(cdn)) return ""
-  return `${cdn}${pathAndSearch}`
+  const base = parseAssetBase(cdn)
+  return base ? `${base.href.replace(/\/+$/, "")}${pathAndSearch}` : ""
 }
 
 /**
@@ -264,6 +278,7 @@ async function cdnHasAsset(cdn: string, assetPath: string): Promise<boolean> {
   try {
     const res = await fetch(`${cdn}${assetPath}`, {
       method: "HEAD",
+      redirect: "error",
       signal: AbortSignal.timeout(4000),
     })
     return res.ok
@@ -287,22 +302,22 @@ export async function getIndexHtmlWithCdn(
   env: any,
   localHtml: string,
 ): Promise<string> {
-  const cdn = await resolveCdnUrl(env, localHtml)
-  if (!cdn) return ensureManifestCredentials(localHtml)
-  // 仅允许 http(s)，防止 ASSET_URLS 被配置成其它 scheme
-  if (!/^https?:\/\//i.test(cdn))
-    return ensureManifestCredentials(localHtml)
+  const base = parseAssetBase(await resolveCdnUrl(env, localHtml))
+  if (!base) return ensureManifestCredentials(localHtml)
+  const cdn = base.href.replace(/\/+$/, "")
   // 供静态资源缺失时的 302 复用同一地址（见 cdnAssetRedirect）
   resolvedCdnCache.set(rawAssetUrls(env), cdn)
   // 是否允许回退到 CDN 的 index.html。默认**不**信任第三方 HTML：CDN 一旦被
   // 投毒/劫持，返回的整页 HTML 会在本站同源执行任意脚本（origin XSS）。
-  // 自建可信 CDN 确实需要该兜底时，显式设置 ASSETS_ALLOW_CDN_HTML=1。
+  const digest = String(env?.ASSETS_CDN_HTML_SHA256 ??
+    (typeof process !== "undefined" ? process.env?.ASSETS_CDN_HTML_SHA256 : "") ?? "").trim().toLowerCase()
+  const allowFlag = env?.ASSETS_ALLOW_CDN_HTML ??
+    (typeof process !== "undefined" ? process.env?.ASSETS_ALLOW_CDN_HTML : "")
   const allowCdnHtml =
-    env?.ASSETS_ALLOW_CDN_HTML === "1" ||
-    env?.ASSETS_ALLOW_CDN_HTML === "true"
+    (allowFlag === "1" || allowFlag === "true") && /^[a-f0-9]{64}$/.test(digest)
   // 缓存必须区分两种来源：允许 CDN HTML 后写入的整页内容，绝不能在后续
   // 默认配置的请求里被复用。
-  const cacheKey = `${cdn}|${allowCdnHtml ? "cdn" : "local"}`
+  const cacheKey = `${cdn}|${allowCdnHtml ? digest : "local"}`
   const hit = cdnHtmlCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < CDN_HTML_TTL_MS) return hit.html
 
@@ -320,17 +335,21 @@ export async function getIndexHtmlWithCdn(
     try {
       const res = await fetch(`${cdn}/index.html`, {
         headers: { accept: "text/html" },
+        redirect: "error",
         signal: AbortSignal.timeout(4000),
       })
-      if (res.ok) {
-        let html = await res.text()
+      if (res.ok && res.body) {
+        const bytes = await streamToBuffer(res.body, 512 * 1024)
+        const sha = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>))
+        const actual = Array.from(sha, (byte) => byte.toString(16).padStart(2, "0")).join("")
+        let html = actual === digest ? new TextDecoder().decode(bytes) : ""
         // 校验确实是 HTML，而非 CDN 的 JSON 错误页（如 npmmirror 的 451 blocked）
         if (/<html/i.test(html)) {
           html = ensureManifestCredentials(injectCdnIntoHtml(html, cdn))
           cdnHtmlCache.set(cacheKey, { html, ts: Date.now() })
           return html
         }
-      }
+      } else await res.body?.cancel()
     } catch {
       // CDN 不可达 / 超时：回退源站
     }

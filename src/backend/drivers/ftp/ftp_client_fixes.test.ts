@@ -1,5 +1,10 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import net from "node:net"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import tls from "node:tls"
 import { test } from "node:test"
 import { FTPClient } from "./ftp-client"
 
@@ -44,6 +49,7 @@ function inTime<T>(promise: Promise<T>, label: string): Promise<T> {
 }
 
 interface FakeServerOptions {
+  certificates?: { key: Buffer; cert: Buffer }
   /** PASV 回复一个无人监听的端口（模拟数据连接被拒） */
   refuseDataConnection?: boolean
   /** LIST/RETR 在 150 之后延迟多少毫秒再发数据（模拟慢传输） */
@@ -56,6 +62,7 @@ interface FakeServerOptions {
 
 class FakeFtpServer {
   readonly commands: string[] = []
+  readonly plainCommands: string[] = []
   readonly uploads = new Map<string, Buffer>()
   readonly files = new Map<string, Buffer>()
   port = 0
@@ -93,12 +100,12 @@ class FakeFtpServer {
     }
   }
 
-  private onControl(socket: net.Socket): void {
+  private onControl(socket: net.Socket, secure = false): void {
     this.sockets.add(socket)
     socket.on("error", () => {})
-    socket.write("220 Fake FTP ready\r\n")
+    if (!secure) socket.write("220 Fake FTP ready\r\n")
     let buffer = ""
-    socket.on("data", (chunk) => {
+    const onData = (chunk: Buffer) => {
       buffer += chunk.toString("utf8")
       for (;;) {
         const idx = buffer.indexOf("\r\n")
@@ -106,9 +113,21 @@ class FakeFtpServer {
         const line = buffer.slice(0, idx)
         buffer = buffer.slice(idx + 2)
         this.commands.push(line)
+        if (!secure) this.plainCommands.push(line)
+        if (!secure && line === "AUTH TLS" && this.opts.certificates) {
+          socket.removeListener("data", onData)
+          socket.write("234 Starting TLS\r\n")
+          const upgraded = new tls.TLSSocket(socket, {
+            isServer: true,
+            secureContext: tls.createSecureContext(this.opts.certificates),
+          })
+          this.onControl(upgraded, true)
+          return
+        }
         void this.handle(socket, line)
       }
-    })
+    }
+    socket.on("data", onData)
   }
 
   private async handle(socket: net.Socket, line: string): Promise<void> {
@@ -125,6 +144,10 @@ class FakeFtpServer {
           break
         case "TYPE":
           socket.write("200 Type set\r\n")
+          break
+        case "PBSZ":
+        case "PROT":
+          socket.write("200 OK\r\n")
           break
         case "OPTS":
           socket.write("200 UTF8 on\r\n")
@@ -173,14 +196,16 @@ class FakeFtpServer {
     }
 
     this.dataServer?.close()
-    const dataServer = net.createServer()
+    const dataServer = this.opts.certificates
+      ? tls.createServer(this.opts.certificates)
+      : net.createServer()
     this.dataServer = dataServer
     await new Promise<void>((resolve) =>
       dataServer.listen(0, "127.0.0.1", () => resolve()),
     )
     const port = (dataServer.address() as net.AddressInfo).port
     this.pendingData = new Promise<net.Socket>((resolve) => {
-      dataServer.once("connection", (dataSocket) => {
+      dataServer.once(this.opts.certificates ? "secureConnection" : "connection", (dataSocket: net.Socket) => {
         this.sockets.add(dataSocket)
         dataSocket.on("error", () => {})
         dataServer.close()
@@ -249,6 +274,61 @@ class FakeFtpServer {
     data.destroy()
   }
 }
+
+test("FTPS fails closed before sending a username or password if AUTH TLS is refused", async () => {
+  const server = new FakeFtpServer()
+  await server.start()
+  const client = new FTPClient({
+    address: `127.0.0.1:${server.port}`,
+    username: "u",
+    password: "p",
+    explicit_tls: true,
+  })
+  try {
+    await assert.rejects(inTime(client.connect(), "FTPS connect"), /AUTH TLS was refused/)
+    assert.deepEqual(server.plainCommands, ["AUTH TLS"])
+  } finally {
+    client.close()
+    await server.stop()
+  }
+})
+
+test("FTPS verifies the peer and encrypts control, upload and download traffic", async (t) => {
+  const openssl = process.env.OPENLIST_TEST_OPENSSL || "openssl"
+  if (spawnSync(openssl, ["version"]).error) return t.skip("OpenSSL unavailable for generating the test certificate")
+  const fixture = mkdtempSync(join(tmpdir(), "openlist-ftps-test-"))
+  t.after(() => rmSync(fixture, { recursive: true, force: true }))
+  const result = spawnSync(openssl, [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+    "-keyout", "key.pem", "-out", "cert.pem",
+  ], { cwd: fixture })
+  assert.equal(result.status, 0, result.stderr.toString())
+  const certificates = {
+    key: readFileSync(join(fixture, "key.pem")),
+    cert: readFileSync(join(fixture, "cert.pem")),
+  }
+  const server = new FakeFtpServer({ certificates })
+  await server.start()
+  const settings = { address: `127.0.0.1:${server.port}`, username: "u", password: "p", explicit_tls: true }
+  const untrusted = new FTPClient(settings)
+  const client = new FTPClient({ ...settings, tls_ca: certificates.cert.toString() })
+  try {
+    await assert.rejects(inTime(untrusted.connect(), "untrusted certificate"), /certificate/i)
+    assert.deepEqual(server.commands, ["AUTH TLS"])
+    assert.deepEqual((await inTime(client.list("/"), "FTPS list")).map((file) => file.name), ["existing.txt"])
+    const stream = await inTime(client.download("/existing.txt"), "FTPS RETR")
+    assert.equal(await inTime(collect(stream), "FTPS download"), "0123456789")
+    await inTime(client.upload("/new.txt", Buffer.from("secure upload")), "FTPS STOR")
+    assert.equal(server.uploads.get("/new.txt")?.toString(), "secure upload")
+    assert.ok(server.commands.includes("PROT P"))
+    assert.deepEqual(server.plainCommands, ["AUTH TLS", "AUTH TLS"])
+  } finally {
+    untrusted.close()
+    client.close()
+    await server.stop()
+  }
+})
 
 function makeClient(port: number, options: Record<string, number> = {}) {
   return new FTPClient(

@@ -1,6 +1,29 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { isSafeUrl } from "./http"
+import dns from "node:dns/promises"
+import { fetchWithAddressPolicy, isSafeUrl } from "./http"
+
+test("a restricted result in a DNS answer prevents the request", async (t) => {
+  t.mock.method(dns, "lookup", async () => [
+    { address: "8.8.8.8", family: 4 },
+    { address: "127.0.0.1", family: 4 },
+  ])
+  const request = t.mock.method(globalThis, "fetch", async () => new Response(null))
+  await assert.rejects(fetchWithAddressPolicy("https://download.example/"), /restricted address/)
+  assert.equal(request.mock.callCount(), 0)
+})
+
+test("a checked DNS answer is passed to a Node dispatcher without changing the URL", async (t) => {
+  const lookup = t.mock.method(dns, "lookup", async () => [{ address: "8.8.8.8", family: 4 }])
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit & { dispatcher?: unknown }) => {
+    assert.equal(url, "https://download.example/file")
+    assert.ok(options.dispatcher)
+    assert.equal(options.redirect, "manual")
+    return new Response("checked")
+  })
+  assert.equal(await (await fetchWithAddressPolicy("https://download.example/file")).text(), "checked")
+  assert.equal(lookup.mock.callCount(), 1)
+})
 
 /**
  * isSafeUrl 的 SSRF 回归测试。

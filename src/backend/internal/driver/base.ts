@@ -1,3 +1,5 @@
+import type { StorageRequestContext } from "../op/storage"
+
 export interface FileItem {
   name: string
   size: number
@@ -8,6 +10,8 @@ export interface FileItem {
   type: number // 1: FOLDER, 2: VIDEO, 3: AUDIO, 4: TEXT, 5: IMAGE, 0: UNKNOWN
   thumb?: string
   raw_url?: string
+  /** The upstream URL contains a reusable credential and must stay server-side. */
+  raw_url_private?: boolean
   /** Headers that must accompany the raw_url request (e.g. Cookie, Referer for cloud drives) */
   raw_url_headers?: Record<string, string>
   /** When the driver could not obtain a download link, the concrete reason (for better 404 reporting) */
@@ -158,16 +162,18 @@ export interface StorageDriver {
     physicalPath: string,
     clientIp?: string,
   ): Promise<FileItem>
-  mkdir(virtualPath: string, physicalPath: string): Promise<void>
+  mkdir(virtualPath: string, physicalPath: string, context?: StorageRequestContext): Promise<void>
   rename(
     virtualPath: string,
     physicalPath: string,
     newName: string,
+    context?: StorageRequestContext,
   ): Promise<void>
   remove(
     virtualPath: string,
     physicalPath: string,
     names: string[],
+    context?: StorageRequestContext,
   ): Promise<void>
   /**
    * 移动条目。
@@ -189,6 +195,7 @@ export interface StorageDriver {
     names: string[],
     srcPhys: string,
     dstPhys: string,
+    context?: StorageRequestContext,
   ): Promise<void>
   /** 语义与 move 完全一致（F-252 契约见 move 注释），只是复制而非搬移。 */
   copy(
@@ -197,6 +204,7 @@ export interface StorageDriver {
     names: string[],
     srcPhys: string,
     dstPhys: string,
+    context?: StorageRequestContext,
   ): Promise<void>
   // 上传内容统一用 Uint8Array：ESA 边缘运行时没有全局 Buffer（Issue #169）。
   // 实现方**不得使用 Buffer 专有方法**（toString(encoding) / Buffer.from /
@@ -206,5 +214,11 @@ export interface StorageDriver {
     virtualPath: string,
     physicalPath: string,
     content: Uint8Array,
+    context?: StorageRequestContext,
   ): Promise<void>
+  getDirectUploadInfo?(
+    relativeDir: string,
+    fileName: string,
+    fileSize?: number,
+  ): Promise<unknown>
 }

@@ -629,7 +629,7 @@ test("F-195: /fs/multipart/complete 拒绝未收齐分片的会话", async () =>
 test("F-022: 同源 /d/ 与 /sd/ 源可通过 validateSource（与 fetchSafe 同一判定）", () => {
   const ctx: any = {
     req: { url: "https://openlist.example/api/fs/seed/update" },
-    env: {},
+    env: { OPENLIST_ORIGIN: "https://openlist.example" },
   }
   const direct = seedTestHelpers.validateSource(ctx, {
     type: "share",
@@ -651,6 +651,15 @@ test("F-022: 同源 /d/ 与 /sd/ 源可通过 validateSource（与 fetchSafe 同
       new URL("https://openlist.example/api/x"),
     ),
     true,
+  )
+  const spoofed = { ...ctx, env: {} }
+  assert.throws(() =>
+    seedTestHelpers.validateSource(spoofed, {
+      type: "openlist-direct",
+      url: "https://openlist.example/d/a.txt",
+      expires_at: "",
+      share_id: "",
+    }),
   )
   // 跨域且不在白名单的源仍然拒绝（同源 /p/ 的路径放到别的域就不算同源）
   assert.throws(() =>
@@ -746,9 +755,8 @@ test("F-021: fetchSafe 跨域重定向剥离 Authorization/Cookie 凭证头", as
     return new Response("junk", { status: 200 })
   }) as any
   try {
-    // 用公网源发起请求：c.req.url 决定 readStoredSeed 里 rawUrl 的 origin
     const res = await fsApp().request(
-      "https://openlist.example/api/fs/seed/parse",
+      "https://untrusted-ingress.example/api/fs/seed/parse",
       {
         method: "POST",
         headers: {
@@ -757,7 +765,11 @@ test("F-021: fetchSafe 跨域重定向剥离 Authorization/Cookie 凭证头", as
         },
         body: JSON.stringify({ seed_path: "/x.bin" }),
       },
-      env,
+      {
+        ...env,
+        OPENLIST_ORIGIN: "https://openlist.example",
+        SSRF_ALLOWED_HOSTS: "openlist.example,mirror.openlist-test.example",
+      },
     )
     // 重定向后取回的内容不是合法种子，400 是预期终点；断言核心在请求头上
     assert.equal(res.status, 400)
@@ -796,7 +808,7 @@ test("F-023: GET /seed/capabilities 带 path 探测必须过读 ACL", async () =
         id: 2,
         username: "guest",
         password: "",
-        role: 0,
+        role: 1,
         permission: 0,
         base_path: "/",
         disabled: false,

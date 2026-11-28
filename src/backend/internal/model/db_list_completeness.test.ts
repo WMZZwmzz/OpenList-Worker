@@ -103,7 +103,7 @@ test("QS-1: 不可证明完整时，非空快照的写入不会被守卫误拦",
   const { backend, stats, getData } = createBackend(SAMPLE, false)
   __setStoreBackendLoaderForTest(async () => backend)
 
-  const env = { DB_DRIVER: "kv", DB_FORMAT: "key" }
+  const env = { DB_DRIVER: "kv", DB_FORMAT: "key", DB_CIPHER: "none" }
   const db = await getDb(env)
   db.settings[0].value = "Renamed"
 

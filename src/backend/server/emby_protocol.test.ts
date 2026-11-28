@@ -8,6 +8,8 @@ import { DEFAULT_CONFIG, MEDIA_TYPES, emptyMediaDb, type MediaItem } from "../in
 import { invalidateMediaCache, saveMediaDb } from "../internal/media/store"
 import { memoryDriver } from "../internal/model/store/driver/memory"
 import { __embyTest, embyRouter, subsonicRouter } from "./emby"
+import { mediaHelpers, meAppkeyRouter } from "./media"
+import { sign } from "hono/jwt"
 
 function buildApp() {
   const app = new Hono()
@@ -150,6 +152,40 @@ test("Emby web notice is not blocked by auth", async () => {
 test("Emby protected endpoint requires token", async () => {
   const res = await buildApp().request("/@emby/Users/Me", {}, {})
   assert.equal(res.status, 401)
+})
+
+test("revoking a media key also invalidates its derived Emby session", async () => {
+  const env = { JWT_SECRET: "test-media-protocol-separate-signing-key" }
+  const core = await getDb(env)
+  const user = { id: 201, username: "media-test-account", password: "unused", role: 0, base_path: "/", disabled: false }
+  core.users.push(user)
+  await saveDb(core, env, { force: true })
+  await resetMediaStore()
+  const db = emptyMediaDb()
+  const key = "olmp_test-fixture-only"
+  db.app_keys.push({ id: 81, user_id: user.id, name: "test", prefix: key.slice(0, 10),
+    secret: await mediaHelpers.sha256Hex(key), plain: key, last_used_at: null,
+    created_at: new Date().toISOString() })
+  await saveMediaDb(env, db)
+
+  const app = buildApp()
+  app.route("/appkey", meAppkeyRouter)
+  const auth = await app.request("/@emby/Users/AuthenticateByName", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ Username: user.username, Pw: key }),
+  }, env)
+  assert.equal(auth.status, 200, await auth.clone().text())
+  const { AccessToken } = await auth.json()
+  const deviceRequest = () => app.request("/@emby/Users/Me", { headers: { "X-Emby-Token": AccessToken } }, env)
+  assert.equal((await deviceRequest()).status, 200)
+  const userJwt = await sign({ id: user.id, exp: Math.floor(Date.now() / 1000) + 60 }, env.JWT_SECRET)
+  const deletion = await app.request("/appkey/delete?id=81", {
+    method: "POST", headers: { Authorization: `Bearer ${userJwt}` },
+  }, env)
+  assert.equal(deletion.status, 200, await deletion.clone().text())
+  invalidateMediaCache()
+  assert.equal((await deviceRequest()).status, 401)
+  assert.equal((await app.request("/@emby/Users/Me", { headers: { "X-Emby-Token": key } }, env)).status, 401)
 })
 
 test("Subsonic extensions are reachable without auth", async () => {

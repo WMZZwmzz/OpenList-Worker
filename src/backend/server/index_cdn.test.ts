@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { test } from "node:test"
 import app, { setSpaFallbackHtml } from "../index"
 
@@ -104,6 +105,7 @@ test("集成[CDN HTML 路径]: 本地哈希不在 CDN 上时改用 CDN 的 index
     ASSETS: makeFakeAssets(),
     ASSET_URLS: "https://cdn-i1.example.com/dist",
     ASSETS_ALLOW_CDN_HTML: "1",
+    ASSETS_CDN_HTML_SHA256: createHash("sha256").update(CDN_HTML).digest("hex"),
   }
   const res = await withFetch(
     () => app.request("/", { headers }, env as any),

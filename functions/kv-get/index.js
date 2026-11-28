@@ -1,7 +1,7 @@
 /**
  * GET /kv-get?key=xxx
  *
- * 读取 KV。需通过鉴权（内部调用标识 或 管理员 JWT）。
+ * 读取 KV。需通过 KV 服务鉴权。
  */
 import { authorize, deny, json, kvMissing, resolveKv } from "../_kv-proxy.js"
 

@@ -3,6 +3,7 @@ import { test } from "node:test"
 import { Hono } from "hono"
 import { rawRouter } from "./raw"
 import { saveDb } from "../internal/model/db"
+import { EmbyDriver } from "../drivers/emby/driver"
 
 /**
  * `/p` 公开代理端点的准入判定 —— 对齐 Go server/handles/down.go 的 canProxy()：
@@ -30,6 +31,15 @@ const dbWith = (storage: any, settings: any[] = []) => ({
       base_path: "/",
       disabled: false,
     },
+    {
+      id: 2,
+      username: "guest",
+      password: "",
+      role: 1,
+      permission: 0,
+      base_path: "/",
+      disabled: false,
+    },
   ],
   storages: [
     {
@@ -49,6 +59,7 @@ const dbWith = (storage: any, settings: any[] = []) => ({
 const appOf = () => {
   const app = new Hono()
   app.route("/p", rawRouter)
+  app.route("/d", rawRouter)
   return app
 }
 
@@ -65,6 +76,21 @@ test("/p：无扩展名的路径同样被拒绝", async () => {
   await saveDb(dbWith({}), env)
   const res = await appOf().request("/p/one/binaryblob", { method: "GET" }, env)
   assert.equal(res.status, 403)
+})
+
+test("a credential-bearing upstream link cannot fall back to a public redirect", async (t) => {
+  t.mock.method(EmbyDriver.prototype, "init", async () => {})
+  t.mock.method(EmbyDriver.prototype, "get", async () => ({
+    name: "movie.mp4", size: 256, is_dir: false, modified: "", sign: "", type: 2,
+    raw_url: "https://media.invalid/movie.mp4",
+    raw_url_private: true,
+  }))
+  const env = { RAW_PROXY_MAX_BYTES: "128" }
+  await saveDb(dbWith({ driver: "Emby", addition: '{"url":"https://media.invalid"}' }), env)
+  const response = await appOf().request("/d/one/movie.mp4", {}, env)
+  assert.equal(response.status, 413)
+  assert.equal(response.headers.get("location"), null)
+  assert.equal(response.headers.get("cache-control"), "private, no-store")
 })
 
 test("/p：关闭代理但属于 text_types 的文本文件仍然放行（不再 403）", async () => {

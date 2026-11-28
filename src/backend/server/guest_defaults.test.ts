@@ -131,12 +131,13 @@ test("存量库升级（guest 启用）：不会被静默改成必须登录", as
 
 test("新装（安装向导 init/setup）：完成后 guest 仍禁用，匿名 401", async () => {
   const env = await freshEnv()
+  env.SETUP_TOKEN = "test-setup-token"
 
   const res = await buildApp().request(
     "/api/public/init/setup",
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Setup-Token": "test-setup-token" },
       body: JSON.stringify({
         username: "admin",
         password: "admin123",

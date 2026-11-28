@@ -47,9 +47,11 @@ export interface Driver {
    * 键值操作（用于 map/key 格式）
    */
   get(key: string, env?: any): Promise<string | null>
-  put(key: string, value: string, env?: any): Promise<void>
+  put(key: string, value: string, env?: any, expiresAt?: number): Promise<void>
   delete(key: string, env?: any): Promise<void>
   list(prefix: string, env?: any): Promise<string[]>
+  /** Atomically change a value only when it still matches the caller's snapshot. */
+  compareAndSet?(key: string, expected: string | null, value: string | null, env?: any, expiresAt?: number): Promise<boolean>
 
   /**
    * SQL 操作（用于 sql 格式，可选）
@@ -140,6 +142,8 @@ export interface StoreBackend {
    * 写入失败应抛出异常（由上层包装成可读错误）。
    */
   save(data: any, env?: any): Promise<boolean>
+  readSnapshot?(env?: any): Promise<{ data: any; revision: string | null }>
+  commitSnapshot?(expected: string | null, revision: string, env?: any): Promise<boolean>
   /** 是否配置了真实可用的持久化目标。未实现时视为始终已配置。 */
   isConfigured?(env?: any): Promise<boolean>
   /** 建表（D1、DO、MySQL 需要）。应幂等。 */

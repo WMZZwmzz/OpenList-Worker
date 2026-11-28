@@ -35,7 +35,7 @@ test("F-112: 存储健康判定按短 TTL 缓存，不逐请求消耗 KV 配额"
   const counter = { get: 0, list: 0 }
   const env: any = {
     DB_DRIVER: "kv",
-    DB_FORMAT: "map",
+    DB_FORMAT: "key",
     JWT_SECRET: "0123456789abcdef0123456789abcdef",
     KV: fakeKv(counter),
   }

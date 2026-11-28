@@ -1181,8 +1181,7 @@ export class MegaApiClient {
       url = `${url}${sep}start=${layout.cipherOffsets[firstChunk]}`
     }
 
-    // MAC verification requires the whole stream starting at chunk 0.
-    const verifyMac = firstChunk === 0
+    const verifyFileMac = firstChunk === 0 && end >= size - 1
     const aes = new MegaAes(aesKey)
     const chunkMacs: Uint8Array[] = []
     let macState: Uint8Array = concatBytes(nonce.subarray(0, 8), nonce.subarray(0, 8))
@@ -1246,9 +1245,9 @@ export class MegaApiClient {
         // Per-chunk MAC over the plaintext (final partial block zero padded).
         macState = cbcMac(plain, aes, macState)
         if (!bytesEqual(macState.subarray(0, 8), mac)) {
-          if (verifyMac) throw new Error("Mega download: MAC verification failed")
+          throw new Error("Mega download: MAC verification failed")
         }
-        chunkMacs.push(macState)
+        if (verifyFileMac) chunkMacs.push(macState)
         macState = concatBytes(nonce.subarray(0, 8), nonce.subarray(0, 8))
 
         chunkIndex++
@@ -1270,7 +1269,10 @@ export class MegaApiClient {
     }
 
     const finalize = () => {
-      if (verifyMac && chunkMacs.length && size > 0) {
+      if (size > 0 && position <= Math.min(end, size - 1)) {
+        throw new Error("Mega download: truncated response")
+      }
+      if (verifyFileMac && chunkMacs.length && size > 0) {
         const mac = condenseMac(chunkMacs, aes)
         if (!bytesEqual(mac, expectedMac)) {
           throw new Error("Mega download: file MAC verification failed")
@@ -1295,6 +1297,7 @@ export class MegaApiClient {
           }
           controller.enqueue(out)
         } catch (e: any) {
+          await reader.cancel().catch(() => {})
           controller.error(e)
         }
       },

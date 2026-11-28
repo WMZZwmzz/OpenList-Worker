@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { test } from "node:test"
 import { saveDb } from "../internal/model/db"
 import {
@@ -12,6 +13,7 @@ import {
 } from "./assets"
 
 const env: any = {}
+const sha256 = (html: string) => createHash("sha256").update(html).digest("hex")
 
 /** 与官方前端产物同构的最小 HTML：含 OPENLIST_CONFIG 与动态 base 脚本 */
 const INDEX_HTML = `<!doctype html>
@@ -196,6 +198,16 @@ test("cdnAssetRedirect: 非静态目录 / 未配置 CDN 时不重定向", async 
   assert.equal(await cdnAssetRedirect(env, "/assets/"), "")
 })
 
+test("CDN asset URLs must use HTTPS without user information", async () => {
+  for (const base of ["http://cdn.example.com", "https://user@cdn.example.com", "https://cdn.example;invalid"]) {
+    const env = { ASSET_URLS: base }
+    assert.equal(await cdnAssetRedirect(env, "/assets/index.js"), "")
+    assert.equal(await withFetch(() => getIndexHtmlWithCdn(env, LOCAL_HTML), () => {
+      throw new Error("invalid CDN must not be contacted")
+    }), LOCAL_HTML)
+  }
+})
+
 test("cdnAssetRedirect: $version 无本地 HTML 时按 env 解析", async () => {
   await saveDb(
     { settings: [], users: [], storages: [], shares: [] },
@@ -296,6 +308,7 @@ test("getIndexHtmlWithCdn: CDN 的 index.html（路径 B）也被补上 use-cred
       {
         ASSET_URLS: "https://cdn-b.example.com/dist",
         ASSETS_ALLOW_CDN_HTML: "1",
+        ASSETS_CDN_HTML_SHA256: sha256(HTML_WITH_MANIFEST),
       },
       LOCAL_HTML,
     )
@@ -366,6 +379,7 @@ test("getIndexHtmlWithCdn: 显式允许时才改用 CDN 的 index.html（哈希�
         {
           ASSET_URLS: "https://cdn-a.example.com/dist",
           ASSETS_ALLOW_CDN_HTML: "1",
+          ASSETS_CDN_HTML_SHA256: sha256(cdnHtml),
         },
         LOCAL_HTML,
       ),
@@ -377,6 +391,16 @@ test("getIndexHtmlWithCdn: 显式允许时才改用 CDN 的 index.html（哈希�
   ])
   assert.match(out, /index-CDN\.js/)
   assert.match(out, /cdn: 'https:\/\/cdn-a\.example\.com\/dist'/)
+
+  const changedDigest = await withFetch(
+    () => getIndexHtmlWithCdn({
+      ASSET_URLS: "https://cdn-a.example.com/dist",
+      ASSETS_ALLOW_CDN_HTML: "1",
+      ASSETS_CDN_HTML_SHA256: sha256(LOCAL_HTML),
+    }, LOCAL_HTML),
+    cdnImpl({ asset: false, html: cdnHtml }),
+  )
+  assert.equal(changedDigest, LOCAL_HTML, "changing the pin must invalidate the cached HTML")
 })
 
 test("getIndexHtmlWithCdn: 默认不信任 CDN 的 index.html（避免同源 XSS）", async () => {
@@ -385,7 +409,7 @@ test("getIndexHtmlWithCdn: 默认不信任 CDN 的 index.html（避免同源 XSS
   const out = await withFetch(
     () =>
       getIndexHtmlWithCdn(
-        { ASSET_URLS: "https://cdn-a.example.com/dist" },
+        { ASSET_URLS: "https://cdn-a.example.com/dist", ASSETS_ALLOW_CDN_HTML: "1" },
         LOCAL_HTML,
       ),
     cdnImpl({ asset: false, html: cdnHtml, log }),
@@ -407,6 +431,7 @@ test("getIndexHtmlWithCdn: 探测失败且 CDN 拦截 .html 时降级为不注�
           ASSET_URLS:
             "https://registry.npmmirror.com/@pkg/9.9.9/files/dist",
           ASSETS_ALLOW_CDN_HTML: "1",
+          ASSETS_CDN_HTML_SHA256: sha256(INDEX_HTML),
         },
         LOCAL_HTML,
       ),
@@ -485,6 +510,7 @@ test("getIndexHtmlWithCdn: $version 用本地 HTML 的版本戳解析 CDN 地址
         {
           ASSET_URLS: "https://cdn-ver.example.com/@pkg@$version/dist",
           ASSETS_ALLOW_CDN_HTML: "1",
+          ASSETS_CDN_HTML_SHA256: sha256(INDEX_HTML),
         },
         INDEX_HTML,
       ),

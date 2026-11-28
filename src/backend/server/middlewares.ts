@@ -2,10 +2,12 @@ import { Context } from "hono"
 import { verify } from "hono/jwt"
 import { checkAdminAuth, isStaticApiToken } from "../pkg/utils"
 import { getDb, readPersistedSecret, ENCRYPTION_SECRET_KV_KEY } from "../internal/model/db"
-import { findUserByTokenPayload, jwtClaimsAcceptable } from "../pkg/permission"
+import { findUserByTokenPayload, getEnabledGuest, jwtClaimsAcceptable } from "../pkg/permission"
 import { clientIpFromContext } from "../pkg/client-ip"
 import { isPasswordStampValid } from "../pkg/password"
 import { isOtpPendingPayload } from "../pkg/otp-pending"
+import { encodeKeyPart } from "../internal/model/store/keycodec"
+import { readPersistedSecretStrict, writePersistedSecret } from "../internal/model/store/json"
 
 // 不再硬编码 JWT 密钥。优先使用环境变量 JWT_SECRET（推荐在生产配置），
 // 否则从持久化后端读取一个随机密钥（首次生成后复用，重启不失效），
@@ -268,8 +270,7 @@ const REVOKED_RELOAD_MS = 30_000
 const revokedJtis = new Map<string, number>()
 let revokedLoadedAt = 0
 let revokedInflight: Promise<void> | null = null
-/** 串行化持久层的 read-modify-write，避免同实例并发注销互相覆盖（F-045）。 */
-let revokedWriteChain: Promise<void> = Promise.resolve()
+const revokedTokenKey = (jti: string) => `openlist_revoked_jti_${encodeKeyPart(jti)}`
 
 /** 剔除本地已过期的 jti（惰性清理，无需定时器）。 */
 function pruneRevokedJtis(now = Math.floor(Date.now() / 1000)): void {
@@ -315,40 +316,13 @@ export async function revokeToken(
   exp: number,
   env: any,
 ): Promise<void> {
-  if (!jti) return
   const now = Math.floor(Date.now() / 1000)
-  // 本实例立即生效（exp 缺失/非法时按「已过期」之前的保守值处理）
-  revokedJtis.set(jti, Number.isFinite(exp) && exp > 0 ? exp : now)
-  // 同一实例内的并发注销必须串行执行 read-modify-write：整表覆盖写下，
-  // 两个并发请求各读旧表再写回会互相丢弃对方的 jti（F-045）。
-  // 跨实例的丢更新仍无法在「整表单键」布局下原子解决（需要后端 CAS 或按
-  // jti 分键），这里保证同实例不丢，并依靠 30s 回读收敛无冲突的写入。
-  const task = revokedWriteChain.then(async () => {
-    try {
-      const { readPersistedSecret, writePersistedSecret } = await import(
-        "../internal/model/db"
-      )
-      let arr: Array<{ jti: string; exp: number }> = []
-      const raw = await readPersistedSecret(env, REVOKED_KV_KEY)
-      if (raw) {
-        try {
-          const parsed = JSON.parse(String(raw))
-          if (Array.isArray(parsed)) arr = parsed
-        } catch {
-          arr = []
-        }
-      }
-      const ts = Math.floor(Date.now() / 1000)
-      // exp 过期的条目自动淘汰，列表不会无限增长
-      arr = arr.filter((i) => i && i.jti && i.exp > ts)
-      if (!arr.some((i) => i.jti === jti)) arr.push({ jti, exp })
-      await writePersistedSecret(env, REVOKED_KV_KEY, JSON.stringify(arr))
-    } catch (e) {
-      console.warn("[JWT] Failed to persist revoked token:", e)
-    }
-  })
-  revokedWriteChain = task
-  await task
+  if (!jti || !Number.isFinite(exp) || exp <= now) return
+  pruneRevokedJtis(now)
+  revokedJtis.set(jti, exp)
+  if (!(await writePersistedSecret(env, revokedTokenKey(jti), String(exp)))) {
+    throw new Error("Unable to persist token revocation")
+  }
 }
 
 export async function isTokenRevoked(jti: string, env: any): Promise<boolean> {
@@ -359,6 +333,12 @@ export async function isTokenRevoked(jti: string, env: any): Promise<boolean> {
   if (localExp !== undefined) {
     if (localExp > now) return true
     revokedJtis.delete(jti)
+  }
+  try {
+    const exp = await readPersistedSecretStrict(env, revokedTokenKey(jti))
+    if (Number(exp) > now) return true
+  } catch {
+    return true
   }
   await ensureRevokedLoaded(env)
   const loadedExp = revokedJtis.get(jti)
@@ -496,6 +476,7 @@ export async function auditMiddleware(c: Context, next: () => Promise<void>) {
       const user = await getUserFromContext(c).catch(() => null)
       const duration = Date.now() - startTime
       const statusCode = c.res.status || 200
+      if (statusCode >= 400 && (!user || user.username === "guest")) return
       const status =
         statusCode >= 200 && statusCode < 400 ? "success" : "failure"
 
@@ -623,19 +604,8 @@ async function resolveUserFromContext(c: Context): Promise<AuthedUser | null> {
   // 只取决于 guest 账号本身是否存在/被禁用，没有额外的站点开关。
   if (!authHeader) {
     try {
-      const db = await getDb(c.env)
-      // allow_guest=false 必须在服务端生效：此前它只是 /api/public/settings
-      // 里给前端看的一个字段，读取类接口照样会把 guest 身份发给匿名请求，
-      // 于是「关闭游客」在关掉登录框后仍然形同虚设。
-      const allowGuest = (db.settings || []).find(
-        (s: any) => s.key === "allow_guest",
-      )
-      const guestAllowed =
-        !allowGuest || String(allowGuest.value ?? "true") !== "false"
-      const guest = guestAllowed
-        ? (db.users || []).find((u: any) => u.username === "guest")
-        : null
-      if (guest && !guest.disabled) {
+      const guest = getEnabledGuest(await getDb(c.env))
+      if (guest) {
         return {
           id: guest.id,
           role: guest.role ?? 1,

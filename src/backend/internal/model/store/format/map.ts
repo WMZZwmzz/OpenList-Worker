@@ -12,7 +12,7 @@ import type { FormatAdapter, Driver } from "../types"
 import { TABLE_NAMES } from "../schema"
 import { tableKeyPrefix } from "../keycodec"
 
-const CONFIG_KEY = "openlist_config"
+export const MAP_CONFIG_KEY = "openlist_config"
 
 /**
  * A-15：DB_FORMAT 从 key 切到 map 时，openlist_config 里存的是 key 格式写入的
@@ -46,11 +46,7 @@ async function loadFromKeyFormat(
   return found ? out : null
 }
 
-export const mapFormat: FormatAdapter = {
-  name: "map",
-
-  async load(driver: Driver, env?: any): Promise<any | null> {
-    const raw = await driver.get(CONFIG_KEY, env)
+export async function decodeMapSnapshot(raw: string | null, driver: Driver, env?: any): Promise<any | null> {
     if (!raw) return null
 
     // key 格式的初始化标记（毫秒时间戳）——按 key 格式读取并迁移。
@@ -74,15 +70,22 @@ export const mapFormat: FormatAdapter = {
       // 仍可正常初始化。
       throw new Error(
         `[mapFormat] persisted config is not valid JSON; refusing to treat it as an ` +
-          `empty database. Restore or explicitly remove the "${CONFIG_KEY}" entry. ` +
+          `empty database. Restore or explicitly remove the "${MAP_CONFIG_KEY}" entry. ` +
           `Cause: ${(err as Error)?.message || String(err)}`,
       )
     }
+}
+
+export const mapFormat: FormatAdapter = {
+  name: "map",
+
+  async load(driver: Driver, env?: any): Promise<any | null> {
+    return decodeMapSnapshot(await driver.get(MAP_CONFIG_KEY, env), driver, env)
   },
 
   async save(data: any, driver: Driver, env?: any): Promise<boolean> {
     const raw = JSON.stringify(data)
-    await driver.put(CONFIG_KEY, raw, env)
+    await driver.put(MAP_CONFIG_KEY, raw, env)
     return true
   },
 }

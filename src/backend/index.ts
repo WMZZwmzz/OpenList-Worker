@@ -2,6 +2,7 @@ import { Hono } from "hono"
 import { rateLimitMiddleware, setupRouter } from "./server/router"
 import { rawRouter } from "./server/raw"
 import {
+  assetCspOrigin,
   assetsRouter,
   getIndexHtmlWithCdn,
   isCdnConfigured,
@@ -15,21 +16,6 @@ import { getStoreConfigErrorDetail } from "./internal/model/store/backend"
 import { storageErrorSummary, uiStorageError } from "./server/storage-error"
 
 const app = new Hono()
-
-/**
- * 从 ASSET_URLS 里提取静态资源 CDN 的 origin，供 CSP 放行。
- * 模板值（$version / @pkg@）只影响路径，origin 仍可安全解析。
- */
-function assetCspOrigins(env: any): string {
-  const raw = String(env?.ASSET_URLS || "")
-  if (!raw) return ""
-  const origins = new Set<string>()
-  for (const entry of raw.split(",")) {
-    const m = entry.trim().match(/^(https?:\/\/[^/]+)/i)
-    if (m) origins.add(m[1])
-  }
-  return Array.from(origins).join(" ")
-}
 
 /**
  * 静态资源 / SPA 壳路径：这些请求不应被存储配置错误拦截，
@@ -116,6 +102,7 @@ function storeGateEnvKey(env: any): string {
     `DB_FORMAT=${String(env.DB_FORMAT ?? "")}`,
     `DB_CIPHER=${String(env.DB_CIPHER ?? "")}`,
     `EO_KV_URLS=${String(env.EO_KV_URLS ?? "")}`,
+    `EO_KV_PROXY_SECRET=${String(env.EO_KV_PROXY_SECRET ?? "").length}`,
     `MYSQL_HOST=${String(env.MYSQL_HOST ?? env.MYSQL_URLS ?? "")}`,
     `JWT_SECRET=${String(env.JWT_SECRET ?? "").length}`,
   ]
@@ -176,15 +163,9 @@ app.use("*", async (c, next) => {
   // 模块级 globalEnvCtx 为 null，会导致 getDb()/saveDb() 退回内存模式，
   // 网盘账号密码与 access_token 无法从 KV 持久化读取）
   //
-  // EdgeOne 场景：KV 只能由 Edge Function 访问，Node 云函数需经 HTTP 代理
-  // 调用 /kv-* 。而 Node 的 fetch 不接受相对 URL，因此这里把当前请求的
-  // origin 注入 env，供 kv 驱动拼出绝对地址（同一部署内自调用）。
   const env = (c.env || {}) as any
   try {
     const reqUrl = new URL(c.req.url)
-    // A-49：EdgeOne Node 云函数调用 KV 代理时会把内部密钥发往
-    // `__requestOrigin`。若平台不校验 Host，Host 可被伪造。优先使用管理员
-    // 显式固定的来源；未配置时才退回请求 origin（并依赖平台 Host 校验）。
     const pinnedOrigin = String(
       env.OPENLIST_ORIGIN || env.PUBLIC_ORIGIN || "",
     )
@@ -293,8 +274,8 @@ app.use("*", async (c, next) => {
   // 这里用缺省填充，保留 /api 更严格的策略；'unsafe-inline' 是为了让构建期
   // 注入的 window.__ASSET_URLS__ 内联脚本继续工作（其内容已做 </script> 转义）。
   if (!h.get("Content-Security-Policy")) {
-    const cdnOrigins = assetCspOrigins(c.env)
-    const extra = cdnOrigins ? ` ${cdnOrigins}` : ""
+    const cdnOrigin = assetCspOrigin(c.env)
+    const extra = cdnOrigin ? ` ${cdnOrigin}` : ""
     c.res.headers.set(
       "Content-Security-Policy",
       `default-src 'self'; script-src 'self' 'unsafe-inline' data: https://static.cloudflareinsights.com${extra}; style-src 'self' 'unsafe-inline'${extra}; img-src 'self' data: blob: https:; font-src 'self' data:${extra}; connect-src 'self'${extra}; media-src 'self' blob: https:${extra}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`,

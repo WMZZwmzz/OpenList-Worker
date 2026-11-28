@@ -25,6 +25,7 @@ const MAX_ENTRIES = 5000
 const MAX_BYTES = 32 * 1024 * 1024
 
 const store = new Map<string, string>()
+const expirations = new Map<string, number>()
 let totalBytes = 0
 
 function entryBytes(key: string, value: string): number {
@@ -58,6 +59,7 @@ function deleteKey(key: string): void {
   const value = store.get(key)
   if (value === undefined) return
   store.delete(key)
+  expirations.delete(key)
   totalBytes -= entryBytes(key, value)
   if (totalBytes < 0) totalBytes = 0
 }
@@ -76,6 +78,9 @@ const SWEEP_EVERY = 64
 
 /** 清扫已过期的缓存信封。 */
 function sweepExpired(now = Date.now()): void {
+  for (const [key, expires] of expirations) {
+    if (expires <= now) deleteKey(key)
+  }
   for (const [key, value] of store) {
     const env = parseEnvelope(value)
     if (env && env.exp <= now) deleteKey(key)
@@ -108,6 +113,7 @@ function enforceLimits(): void {
 /** 仅供测试：清空内存驱动并复位计数。 */
 export function __resetMemoryDriverForTest(): void {
   store.clear()
+  expirations.clear()
   totalBytes = 0
 }
 
@@ -128,13 +134,14 @@ export const memoryDriver: Driver = {
   },
 
   async get(key: string): Promise<string | null> {
+    if ((expirations.get(key) ?? Infinity) <= Date.now()) deleteKey(key)
     const value = store.get(key)
     if (value === undefined) return null
     touch(key)
     return value
   },
 
-  async put(key: string, value: string): Promise<void> {
+  async put(key: string, value: string, _env?: any, expiresAt?: number): Promise<void> {
     const previous = store.get(key)
     if (previous !== undefined) {
       totalBytes -= entryBytes(key, previous)
@@ -142,12 +149,22 @@ export const memoryDriver: Driver = {
     // 先 delete 再 set：保证顺序即最近写入顺序（与 touch 一致）
     store.delete(key)
     store.set(key, value)
+    if (expiresAt === undefined) expirations.delete(key)
+    else expirations.set(key, expiresAt)
     totalBytes += entryBytes(key, value)
     enforceLimits()
   },
 
   async delete(key: string): Promise<void> {
     deleteKey(key)
+  },
+
+  async compareAndSet(key, expected, value, env, expiresAt) {
+    if ((expirations.get(key) ?? Infinity) <= Date.now()) deleteKey(key)
+    if ((store.get(key) ?? null) !== expected) return false
+    if (value === null) deleteKey(key)
+    else await memoryDriver.put(key, value, env, expiresAt)
+    return true
   },
 
   async list(prefix: string): Promise<string[]> {
