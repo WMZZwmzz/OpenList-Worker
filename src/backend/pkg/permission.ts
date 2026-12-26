@@ -2,6 +2,7 @@ import {
   collapsePathSegments,
   canonicalVirtualPath,
   decodePathFully,
+  PathDecodingError,
 } from "./path"
 
 export enum UserRole {
@@ -272,10 +273,14 @@ export function isWithinUserRoot(
   user: UserPermissionObj | null | undefined,
   actualPath: string,
 ): boolean {
-  const root = canonicalVirtualPath(getActualPath(user, "/"))
-  const target = canonicalVirtualPath(actualPath)
-  if (root === "/") return true
-  return target === root || target.startsWith(root + "/")
+  try {
+    const root = getActualPath(user, "/")
+    const target = canonicalVirtualPath(actualPath)
+    return root === "/" || target === root || target.startsWith(root + "/")
+  } catch (error) {
+    if (error instanceof PathDecodingError) return false
+    throw error
+  }
 }
 
 export function getEnabledGuest(db: any) {

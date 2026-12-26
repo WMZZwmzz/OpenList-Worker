@@ -7,7 +7,13 @@ import { Hono } from "hono"
 import { sign } from "hono/jwt"
 import { fsRouter } from "./fs"
 import { rawRouter } from "./raw"
-import { getDb, saveDb } from "../internal/model/db"
+import { webdavRouter } from "./webdav"
+import { s3Router } from "./s3"
+import { PermissionBit } from "../pkg/permission"
+import { PathDecodingError } from "../pkg/path"
+import { LocalDriver } from "../drivers/local"
+import { deleteSession, getSession } from "../internal/upload/multipart"
+import { getDb, resolvePath, saveDb } from "../internal/model/db"
 import { WebdavDriver } from "../drivers/webdav/driver"
 
 /**
@@ -426,4 +432,119 @@ test("F-009: /fs/copy、/fs/move、/fs/recursive_move 的源路径必须满足�
     token,
   )
   assert.equal(plainCopy.status, 200, await plainCopy.text())
+})
+
+test("SEC-01/02: 文件、归档、上传和协议网关拒绝未收敛的路径", async (t) => {
+  const root = makeRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const a = newApp()
+  a.route("/s3", s3Router)
+  a.route("/dav", webdavRouter)
+  const token = await seed(root, [], [], [], WRITE_PERMISSION |
+    (1 << PermissionBit.READ_ARCHIVES) | (1 << PermissionBit.WEBDAV_READ) |
+    (1 << PermissionBit.OFFLINE_DOWNLOAD))
+  const headers = { Authorization: 'Bearer ' + token }
+  const segment = "%" + "25".repeat(64) + "41"
+  const file = "/" + segment + "/archive.zip"
+  await assert.rejects(resolvePath(file), PathDecodingError)
+  for (const method of ["get", "dirs", "list", "archive/meta", "archive/list"]) {
+    const res = await post(a, "/api/fs/" + method, { path: file }, token)
+    assert.equal(res.status, 400, method)
+    assert.equal((await res.json()).code, 400)
+  }
+  for (const method of ["offline_download", "rapid_upload"]) {
+    const res = await post(a, "/api/fs/seed/" + method, {
+      target_path: "/" + segment,
+      seed: { name: "example", files: [{ path: "sample.txt", size: 1 }] },
+    }, token)
+    assert.equal(res.status, 400, method)
+    assert.match((await res.json()).message, /maximum rounds/)
+  }
+  for (const upload of [file, "/" + segment, "/%2Ffile.txt"]) {
+    const res = await a.request("/api/fs/multipart/init", {
+      method: "POST",
+      headers: { ...headers, "File-Path": encodeURIComponent(upload), "X-File-Size": "1" },
+    })
+    assert.equal(res.status, 400, upload)
+  }
+  const encoded = encodeURIComponent(segment)
+  assert.equal((await a.request("/s3/bucket/" + encoded, { headers })).status, 403)
+  assert.equal((await a.request("/dav/" + encoded, { headers, method: "PROPFIND" })).status, 403)
+  const dirs = await post(a, "/api/fs/dirs", { path: "/" }, token)
+  assert.equal((await dirs.json()).code, 200)
+})
+
+test("SEC-01: 已授权的分享可在访问者个人根目录之外读取", async (t) => {
+  const root = makeRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(root, "shared.txt"), "shared")
+  const token = await seed(root, [], [{ id: "public", creator_id: 3, files: ["/local/shared.txt"] }])
+  const db = await getDb()
+  db.users.push({ id: 3, username: "publisher", role: 0, base_path: "/local", permission: SHARE_PERMISSION })
+  await saveDb(db, {}, { force: true })
+  const res = await post(newApp(), "/api/fs/get", { path: "/@s/public" }, token)
+  const body = await res.json()
+  assert.equal(body.code, 200)
+  assert.equal(body.data.name, "shared.txt")
+})
+
+test("SEC-02: 分片会话绑定规范目录，改根或收紧 ACL 后不能继续写入", async (t) => {
+  const root = makeRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const token = await seed(root, [])
+  const a = newApp()
+  const calls: string[] = []
+  const proto = LocalDriver.prototype as any
+  proto.createUploadSession = async (dir: string) => {
+    calls.push(dir)
+    return { session: "fixture" }
+  }
+  proto.uploadPart = async () => { calls.push("chunk") }
+  proto.completeUploadSession = async () => { calls.push("complete") }
+  t.after(() => {
+    delete proto.createUploadSession
+    delete proto.uploadPart
+    delete proto.completeUploadSession
+  })
+  const auth = { Authorization: "Bearer " + token }
+  const init = async (file: string) => {
+    const res = await a.request("/api/fs/multipart/init", {
+      method: "POST",
+      headers: { ...auth, "File-Path": encodeURIComponent(file), "X-File-Size": "1" },
+    })
+    assert.equal(res.status, 200)
+    return (await res.json()).data
+  }
+  const first = await init("/./protected//a.txt")
+  t.after(() => deleteSession(first.upload_id))
+  assert.equal(getSession(first.upload_id)?.path, "/protected/a.txt")
+  assert.equal((await init("/protected/a.txt")).resumed, true)
+  const chunk = (id = first.upload_id) => a.request("/api/fs/multipart/chunk", {
+    method: "PUT", body: "x",
+    headers: { ...auth, "X-Upload-Id": id, "X-Chunk-Index": "0" },
+  })
+  const complete = (id = first.upload_id) => a.request("/api/fs/multipart/complete", {
+    method: "POST", headers: { ...auth, "X-Upload-Id": id },
+  })
+  assert.equal((await chunk()).status, 200)
+  const db = await getDb()
+  db.metas = [{ ...metaBase, path: "/local/u1/protected/a.txt", write_users: [999] }]
+  await saveDb(db, {}, { force: true })
+  assert.equal((await chunk()).status, 403)
+  assert.equal((await complete()).status, 403)
+  db.metas = []
+  db.users.find((u: any) => u.id === TENANT_ID).base_path = "/local/u1/restricted"
+  await saveDb(db, {}, { force: true })
+  assert.equal((await chunk()).status, 404)
+  assert.equal((await complete()).status, 404)
+  const second = await init("/protected/a.txt")
+  t.after(() => deleteSession(second.upload_id))
+  assert.notEqual(second.upload_id, first.upload_id)
+  assert.equal((await chunk(second.upload_id)).status, 200)
+  assert.equal((await complete(second.upload_id)).status, 200)
+  assert.equal(getSession(second.upload_id), undefined)
+  assert.deepEqual(calls, [
+    "/local/u1/protected", "chunk",
+    "/local/u1/restricted/protected", "chunk", "complete",
+  ])
 })

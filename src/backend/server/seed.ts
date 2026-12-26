@@ -109,7 +109,7 @@ function storageContext(c: any, user?: any) {
 
 /** seed 读取前校验 meta 密码 / read_users；失败一律拒绝。 */
 async function assertSeedReadable(c: any, user: any, path: string) {
-  const meta = await getNearestMeta(path, c.env).catch(() => null)
+  const meta = await getNearestMeta(path, c.env)
   if (!canAccess(user, meta, path, "")) {
     // L-13：错误文案不回显虚拟路径 —— 否则攻击者可拿候选路径批量试错，
     // 从「路径不存在」与「无权读取」的差异里枚举目录结构。
@@ -120,7 +120,7 @@ async function assertSeedReadable(c: any, user: any, path: string) {
 
 /** seed 直接调驱动写入（分片/直传）时补 meta.write_users 门禁。 */
 async function assertSeedWritable(c: any, user: any, path: string) {
-  const meta = await getNearestMeta(path, c.env).catch(() => null)
+  const meta = await getNearestMeta(path, c.env)
   if (!canWriteMeta(user, meta, path)) {
     // L-13：同上，不回显路径
     throw new Error("permission denied: not in write_users for the requested path")
@@ -181,13 +181,8 @@ function writableActualPath(user: any, value: unknown): string {
     throw new Error("Writing through a share path is not allowed")
   }
   const actualPath = getActualPath(user, virtualPath)
-  const basePath = normalizeVirtualPath(user?.base_path || "/")
-  if (
-    basePath !== "/" &&
-    actualPath !== basePath &&
-    !actualPath.startsWith(`${basePath}/`)
-  ) {
-    throw new Error("Target path is outside the user base path")
+  if (!isWithinUserRoot(user, actualPath)) {
+    throw new Error("Permission denied: target path is outside the user root")
   }
   return actualPath
 }
@@ -860,9 +855,10 @@ async function uploadStreamToDriver(
   if (!name) throw new Error("Target file name is required")
   const dir = "/" + parts.join("/")
   // 目标可能落在带 write_users 的目录下；这些分支直接调驱动，不经过 op 层门禁。
+  if (!isWithinUserRoot(user, dir)) throw new Error("Permission denied")
   await assertSeedWritable(c, user, actualTarget)
-  const resolved = await resolvePath(actualTarget)
-  const resolvedDir = await resolvePath(dir)
+  const resolved = await resolvePath(actualTarget, c.env)
+  const resolvedDir = await resolvePath(dir, c.env)
   if (resolved.isVirtual || resolvedDir.isVirtual || !resolved.storage) {
     throw new Error("Target storage was not found")
   }
@@ -1634,10 +1630,13 @@ async function transferBody(
     ) {
       throw new Error("selected_files contains an invalid index")
     }
+    // 路径校验必须先于可选的驱动探测。中转模式也要在首次写入前校验最终目录。
+    const actualRoot = writableActualPath(user, targetRoot)
+    if (transitMode) writableActualPath(user, finalRoot)
     let targetDriver = ""
     let targetMountPath = ""
     try {
-      const resolved = await resolvePath(getActualPath(user, targetRoot))
+      const resolved = await resolvePath(actualRoot, c.env)
       if (!resolved.isVirtual && resolved.storage) {
         targetDriver = resolved.storage.driver || ""
         targetMountPath = resolved.storage.mount_path || ""

@@ -15,6 +15,8 @@ import {
   createDriver,
   flushPendingDriverState,
   getItem,
+  listItems,
+  StoragePermissionError,
   getOrCreateDriver,
   moveItems,
   renameItem,
@@ -345,4 +347,15 @@ test("F-322: quark pending cookies persist through flushPendingDriverState", asy
     (s: any) => s.id === "storage-quark-flush",
   )
   assert.equal(JSON.parse(stAlias.addition).cookie, "old=2; __puus=rotated2")
+})
+
+test("SEC-01: 带身份的存储读取在解析驱动前检查根目录和分享范围", async () => {
+  const user = { role: 0, permission: 0, base_path: "/home" }
+  for (const read of [getItem, listItems]) {
+    await assert.rejects(read("/other", { user }), StoragePermissionError)
+    await assert.rejects(
+      read("/other", { user, authorizedReadPath: "/published" }),
+      StoragePermissionError,
+    )
+  }
 })

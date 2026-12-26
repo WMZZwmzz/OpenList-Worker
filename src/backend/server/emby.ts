@@ -3159,8 +3159,12 @@ const handleSubsonic = async (c: any, methodRaw: string) => {
       if (!item || !(await mediaHelpers.canAccessItem(c.env, user, item))) {
         return c.body(null, 404)
       }
-      const settings = await getSettingsMap(c.env)
       const path = mediaHelpers.itemPath(item)
+      // 合并条目可能选中另有独立 ACL 的子文件，签名前须检查最终路径。
+      if (!(await mediaHelpers.pathReadable(c.env, user, path))) {
+        return c.body(null, 404)
+      }
+      const settings = await getSettingsMap(c.env)
       const expires = await getSignExpiresIn(c, DEFAULT_DOWNLOAD_LINK_TTL)
       const sign = await signDownloadPath(c, path, expires)
       // media_subsonic_proxy_stream：不跟随 302 的客户端直接走 /p

@@ -1,7 +1,7 @@
 import { getDb } from "../internal/model/db"
 import type { UserPermissionObj } from "./permission"
 import { isAdmin } from "./permission"
-import { canonicalVirtualPath, decodePathFully } from "./path"
+import { canonicalVirtualPath, decodePathFully, PathDecodingError } from "./path"
 
 /**
  * Meta 消费层（对齐 Go server/common/check.go）。
@@ -197,7 +197,14 @@ export async function filterReadableChildren<T extends { name: string }>(
   const parentMeta = await getNearestMeta(parent, env)
   const visible: T[] = []
   for (const item of items) {
-    const name = decodePathFully(item.name)
+    // 单个无法规范化的驱动条目不应阻断整个目录的浏览。
+    let name: string
+    try {
+      name = decodePathFully(item.name)
+    } catch (error) {
+      if (error instanceof PathDecodingError) continue
+      throw error
+    }
     if (!name || name.includes("/") || name === "." || name === "..") continue
     if (isHidden(parentMeta, parent, item.name)) continue
     const target = `${parent === "/" ? "" : parent}/${name}`

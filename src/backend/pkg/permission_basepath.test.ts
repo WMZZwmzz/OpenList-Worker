@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { getActualPath, isWithinUserRoot } from "./permission"
-import { decodePathFully } from "./path"
+import { decodePathFully, PathDecodingError } from "./path"
 
 /**
  * 复刻 internal/model/db.ts resolvePath() 的 cleanPath 计算（2236-2301）：
@@ -148,4 +148,21 @@ test("F-064: 规范化后的 base_path 仍然无法被 .. 逃逸", () => {
       `escape: req=${JSON.stringify(req)} actual=${JSON.stringify(actual)}`,
     )
   }
+})
+
+test("SEC-01/02: 解码必须收敛，达到上限且已稳定的路径仍可使用", () => {
+  const nested = (n: number) => "/%" + "25".repeat(n - 1) + "41/file.txt"
+  const actual = getActualPath(tenant, nested(64))
+  assert.equal(actual, "/u1/A/file.txt")
+  assert.equal(resolvePathView(actual), actual)
+  assert.equal(isWithinUserRoot(tenant, actual), true)
+  for (const depth of [65, 66, 128]) {
+    const path = nested(depth)
+    assert.throws(() => decodePathFully(path), PathDecodingError)
+    assert.throws(() => getActualPath(tenant, path), PathDecodingError)
+    assert.throws(() => getActualPath(tenant, "/@s/id" + path, { share: true }), PathDecodingError)
+    assert.equal(isWithinUserRoot(tenant, "/u1" + path), false)
+  }
+  assert.equal(decodePathFully("/100%.txt/a%20b/%252525"), "/100%.txt/a b/%")
+  assert.throws(() => decodePathFully("/bad%E0%A4"), PathDecodingError)
 })

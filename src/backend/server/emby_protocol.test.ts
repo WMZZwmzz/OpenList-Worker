@@ -376,3 +376,49 @@ test("Emby 封面：剧集封面同样经过 meta 校验", async () => {
   assert.equal(denied.status, 404)
 })
 
+
+test("SEC-03: Subsonic 播放与下载对最终子文件执行密码和 read_users 检查", async (t) => {
+  const env = { JWT_SECRET: "subsonic-path-test-signing-key-1234" }
+  const core = await getDb(env)
+  const user = { id: 202, username: "listener", role: 0, permission: 0, base_path: "/music", disabled: false }
+  const previousMetas = core.metas
+  core.users.push(user)
+  t.after(async () => {
+    core.users = core.users.filter((u: any) => u.id !== user.id)
+    core.metas = previousMetas
+    await saveDb(core, env, { force: true })
+    await resetMediaStore()
+  })
+  await resetMediaStore()
+  const media = emptyMediaDb()
+  media.configs = [{ ...DEFAULT_CONFIG("music"), enabled: true }]
+  media.items = [mediaItem({
+    id: 17, media_type: "music", folder_path: "/music", file_name: "album",
+    episodes: JSON.stringify([{ index: 1, file_name: "track.flac" }]),
+  })]
+  const key = "olmp_subsonic-fixture-only"
+  media.app_keys.push({
+    id: 82, user_id: user.id, name: "test", prefix: key.slice(0, 10),
+    secret: await mediaHelpers.sha256Hex(key), plain: key, last_used_at: null,
+    created_at: new Date().toISOString(),
+  })
+  await saveMediaDb(env, media)
+  const app = buildApp()
+  const path = "/music/album/track.flac"
+  for (const acl of [null, { password: "private" }, { read_users: [999] }]) {
+    core.metas = acl ? [{ id: 1, path, ...acl }] : []
+    await saveDb(core, env, { force: true })
+    for (const method of ["stream", "download"]) {
+      const res = await app.request("/@rest/" + method + "?id=so-17&apiKey=" + key, {}, env)
+      if (acl) {
+        assert.equal(res.status, 404)
+        assert.equal(res.headers.get("location"), null)
+      } else {
+        assert.equal(res.status, 302, await res.clone().text())
+        const url = new URL(res.headers.get("location")!)
+        assert.equal(url.pathname, "/d" + path)
+        assert.ok(url.searchParams.get("sign"))
+      }
+    }
+  }
+})

@@ -174,7 +174,7 @@ export function getSession(uploadId: string): MultipartSession | undefined {
 }
 
 /**
- * 查找同 owner + path + size 的未完成会话（用于断点续传）。
+ * 查找同 owner + owner_root + path + size 的未完成会话（用于断点续传）。
  *
  * `ownerId` 必填：会话必须按所有者隔离，否则不同用户会共享同一上传会话并拿到
  * 同一 upload_id 继续灌分片。未绑定所有者的历史会话不再被复用，避免跨用户命中。
@@ -183,10 +183,11 @@ export function findReceivingSession(
   path: string,
   size: number,
   ownerId?: number,
+  ownerRoot?: string,
 ): MultipartSession | undefined {
   if (ownerId === undefined) return undefined
   for (const s of sessions.values()) {
-    if (s.owner_id !== ownerId) continue
+    if (s.owner_id !== ownerId || s.owner_root !== ownerRoot) continue
     if (
       s.path === path &&
       s.size === size &&

@@ -162,6 +162,8 @@ export interface StorageRequestContext {
    */
   user?: UserPermissionObj | null
   metaPassword?: string
+  /** 分享解析或管理员 force_root 已授权的单个读取目标，不适用于写操作或子路径。 */
+  authorizedReadPath?: string
   /**
    * F-405 残留收尾：客户端 IP（来自 pkg/client-ip，可能为 "unknown"）。
    * 驱动可选用它参与 CDN 防盗链签名（如 bunny_storage 的
@@ -240,6 +242,16 @@ function assertWithinUserRoot(
   if (!isWithinUserRoot(user, virtualPath)) {
     throw new StoragePermissionError()
   }
+}
+
+function assertReadPath(path: string, context?: StorageRequestContext): void {
+  if (context?.authorizedReadPath !== undefined) {
+    if (path !== context.authorizedReadPath || canonicalVirtualPath(path) !== path) {
+      throw new StoragePermissionError()
+    }
+    return
+  }
+  assertWithinUserRoot(path, context)
 }
 
 /**
@@ -1459,6 +1471,7 @@ export async function listItems(
   virtualPath: string,
   requestContext?: StorageRequestContext,
 ): Promise<{ content: FileItem[]; provider: string; storage?: any }> {
+  assertReadPath(virtualPath, requestContext)
   const resolved = await resolvePath(virtualPath, requestContext?.env)
   return listItemsResolved(resolved, virtualPath, requestContext)
 }
@@ -1601,6 +1614,7 @@ export async function getItem(
   virtualPath: string,
   requestContext?: StorageRequestContext,
 ): Promise<{ item: FileItem; provider: string; rawUrl: string }> {
+  assertReadPath(virtualPath, requestContext)
   const resolved = await resolvePath(virtualPath, requestContext?.env)
   return getItemResolved(resolved, virtualPath, requestContext)
 }

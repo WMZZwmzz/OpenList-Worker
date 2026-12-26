@@ -123,12 +123,7 @@ export async function canAccessItem(env: any, user: any, item: MediaItem) {
   if (!isWithinUserRoot(user, item.folder_path)) return false
   // 目录合并条目要检查到具体文件路径，避免仅凭父目录判断绕过 meta
   const target = `${item.folder_path.replace(/\/+$/, "")}/${item.file_name}`
-  try {
-    const meta = await getNearestMeta(target, env)
-    return canAccess(user, meta, target, "")
-  } catch {
-    return true
-  }
+  return pathReadable(env, user, target)
 }
 
 async function accessibleItems(env: any, user: any, items: MediaItem[]) {

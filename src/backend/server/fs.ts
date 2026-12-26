@@ -50,7 +50,9 @@ import {
 import { safeErrorMessage } from "../pkg/errs"
 import { clientIpFromContext } from "../pkg/client-ip"
 import {
+  canonicalVirtualPath,
   encodeDownloadPath,
+  PathDecodingError,
   decodePathFully,
   safeDecodeComponent,
 } from "../pkg/path"
@@ -184,6 +186,13 @@ const getStorageRequestContext = (c: any, explicitUser?: any, metaPassword?: str
 const permissionDenied = (c: any) =>
   c.json({ code: 403, message: "Permission denied", data: null }, 403)
 
+// 保留各接口原有的服务端错误状态码，非法路径与权限错误统一使用 4xx。
+function fsErrorResponse(c: any, error: unknown, status: 200 | 500 = 200) {
+  if (error instanceof PathDecodingError) return error.getResponse()
+  if (error instanceof StoragePermissionError) return permissionDenied(c)
+  return c.json({ code: 500, message: safeErrorMessage(error), data: null }, status)
+}
+
 /** 读取正整数环境变量（env 绑定优先，其次 process.env），非法值回落到默认。 */
 function parsePositiveIntEnv(c: any, key: string, fallback: number): number {
   const raw =
@@ -216,7 +225,7 @@ async function deniedByMetaWriteAcl(
     try {
       meta = await getNearestMeta(p, c.env)
     } catch {
-      meta = null
+      return true
     }
     if (!meta) continue
     if (!canWriteMeta(user, meta, p)) return true
@@ -243,7 +252,7 @@ async function deniedByMetaReadAcl(
   try {
     meta = await getNearestMeta(targetPath, c.env)
   } catch {
-    meta = null
+    return true
   }
   if (!meta) return false
   return !canAccess(user, meta, targetPath, password || "")
@@ -348,12 +357,9 @@ fsRouter.post("/dirs", async (c) => {
   if (body.force_root && !isAdmin(user)) {
     return c.json({ code: 403, message: "Permission denied", data: null }, 403)
   }
-  let reqPath = rawPath
-  if (!body.force_root) {
-    // 只有分享端点声明 share: true；否则 /@s 会被当成普通段并套用 base_path，
-    // 避免「直通存储根」成为跨租户入口（N-1）。
-    reqPath = getActualPath(user, reqPath, { share: isShare })
-  }
+  const reqPath = body.force_root && !isShare
+    ? canonicalVirtualPath(rawPath)
+    : getActualPath(user, rawPath, { share: isShare })
   try {
     // Share path support for completeness
     // F-017：用 isSharePath（"/@s" 或 "/@s/" 前缀）判定；startsWith("/@s")
@@ -390,7 +396,7 @@ fsRouter.post("/dirs", async (c) => {
         const dirs = []
         for (const f of shareRes.share.files || []) {
           try {
-            const { item } = await getItem(f, requestContext)
+            const { item } = await getItem(f, { ...requestContext, authorizedReadPath: f })
             if (item.is_dir) {
               const segs = String(f).split("/").filter(Boolean)
               dirs.push({
@@ -404,7 +410,9 @@ fsRouter.post("/dirs", async (c) => {
         }
         return c.json({ code: 200, message: "success", data: dirs })
       }
-      const { content } = await listItems(shareRes.realPath!, requestContext)
+      const { content } = await listItems(shareRes.realPath!, {
+        ...requestContext, authorizedReadPath: shareRes.realPath,
+      })
       const visible = await filterReadableChildren(content, shareRes.realPath!, user, body.password || "", c.env)
       const dirs = visible
         .filter((item: any) => item.is_dir)
@@ -418,6 +426,7 @@ fsRouter.post("/dirs", async (c) => {
     // 对齐 Go handles.FsDirs：目录树接口必须与 /fs/list 受同一套 meta 判定
     // （密码保护 + read_users 白名单）。历史缺陷：只列目录不做任何校验，
     // 任何登录用户都能直接枚举出受保护目录的结构。
+    if (!body.force_root && !isWithinUserRoot(user, reqPath)) return permissionDenied(c)
     const dirMeta = await getNearestMeta(reqPath, c.env)
     if (!canAccess(user, dirMeta, reqPath, body.password || "")) {
       return c.json(
@@ -429,7 +438,10 @@ fsRouter.post("/dirs", async (c) => {
         403,
       )
     }
-    const { content } = await listItems(reqPath, requestContext)
+    const { content } = await listItems(
+      reqPath,
+      body.force_root ? { ...requestContext, authorizedReadPath: reqPath } : requestContext,
+    )
     const visible = await filterReadableChildren(content, reqPath, user, body.password || "", c.env)
     const dirs = visible
       .filter((item: any) => item.is_dir)
@@ -439,7 +451,7 @@ fsRouter.post("/dirs", async (c) => {
       }))
     return c.json({ code: 200, message: "success", data: dirs })
   } catch (err: any) {
-    return c.json({ code: 500, message: safeErrorMessage(err), data: null })
+    return fsErrorResponse(c, err)
   }
 })
 
@@ -513,7 +525,7 @@ fsRouter.post("/list", async (c) => {
           const segs = String(f).split("/").filter(Boolean)
           const name = segs[segs.length - 1] || f
           try {
-            const { item } = await getItem(f, requestContext)
+            const { item } = await getItem(f, { ...requestContext, authorizedReadPath: f })
             items.push({
               name,
               size: item.size || 0,
@@ -526,7 +538,7 @@ fsRouter.post("/list", async (c) => {
           } catch {
             // If getItem failed, probe by listing — a listable path is a folder
             try {
-              await listItems(f, requestContext)
+              await listItems(f, { ...requestContext, authorizedReadPath: f })
               items.push({
                 name,
                 size: 0,
@@ -568,7 +580,7 @@ fsRouter.post("/list", async (c) => {
       // Mapped to a real path — fall through to normal listing
       const { content, provider } = await listItems(
         shareRes.realPath!,
-        requestContext,
+        { ...requestContext, authorizedReadPath: shareRes.realPath },
       )
       const visible = await filterReadableChildren(content, shareRes.realPath!, user, body.password || "", c.env)
       const normalized = visible.map((item) => ({
@@ -597,6 +609,7 @@ fsRouter.post("/list", async (c) => {
       })
     }
 
+    if (!isWithinUserRoot(user, reqPath)) return permissionDenied(c)
     // 普通路径：应用 meta 权限（密码 + read_users + readme/header + hide 过滤）
     const meta = await getNearestMeta(reqPath, c.env)
     if (!canAccess(user, meta, reqPath, body.password || "")) {
@@ -745,7 +758,7 @@ fsRouter.post("/list", async (c) => {
       },
     })
   } catch (err: any) {
-    return c.json({ code: 500, message: safeErrorMessage(err), data: null })
+    return fsErrorResponse(c, err)
   }
 })
 
@@ -820,7 +833,7 @@ fsRouter.post("/get", async (c) => {
       const shareId = reqPath.split("/").filter(Boolean)[1] || ""
       const { item, provider } = await getItem(
         shareRes.realPath!,
-        requestContext,
+        { ...requestContext, authorizedReadPath: shareRes.realPath },
       )
       const subPath = reqPath.replace(/^\/@s\/[^/]+/, "")
       return c.json({
@@ -849,6 +862,7 @@ fsRouter.post("/get", async (c) => {
       })
     }
 
+    if (!isWithinUserRoot(user, reqPath)) return permissionDenied(c)
     // 普通路径：应用 meta 权限（密码 + read_users + readme/header）
     const meta = await getNearestMeta(reqPath, c.env)
     if (!canAccess(user, meta, reqPath, body.password || "")) {
@@ -956,7 +970,7 @@ fsRouter.post("/get", async (c) => {
       },
     })
   } catch (err: any) {
-    return c.json({ code: 500, message: safeErrorMessage(err), data: null })
+    return fsErrorResponse(c, err)
   }
 })
 
@@ -1017,7 +1031,7 @@ fsRouter.post("/mkdir", async (c) => {
     await makeDirectory(reqPath, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null })
+    return fsErrorResponse(c, e)
   }
 })
 
@@ -1042,8 +1056,7 @@ fsRouter.post("/rename", async (c) => {
     await renameItem(actualOldPath, cleanName, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    if (e instanceof StoragePermissionError) return permissionDenied(c)
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null })
+    return fsErrorResponse(c, e)
   }
 })
 
@@ -1080,8 +1093,7 @@ fsRouter.post("/remove", async (c) => {
     await removeItems(actualDir, cleanNames, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    if (e instanceof StoragePermissionError) return permissionDenied(c)
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null })
+    return fsErrorResponse(c, e)
   }
 })
 
@@ -1131,8 +1143,7 @@ fsRouter.post("/move", async (c) => {
     await moveItems(actualSrcDir, actualDstDir, cleanNames, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    if (e instanceof StoragePermissionError) return permissionDenied(c)
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null })
+    return fsErrorResponse(c, e)
   }
 })
 
@@ -1186,8 +1197,7 @@ fsRouter.post("/copy", async (c) => {
     await copyItems(actualSrcDir, actualDstDir, cleanNames, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    if (e instanceof StoragePermissionError) return permissionDenied(c)
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null })
+    return fsErrorResponse(c, e)
   }
 })
 
@@ -1228,7 +1238,7 @@ fsRouter.put("/put", async (c) => {
     await putItem(reqPath, body.buffer, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null })
+    return fsErrorResponse(c, e)
   }
 })
 
@@ -1301,7 +1311,7 @@ fsRouter.put("/form", async (c) => {
     await putItem(reqPath, buffer, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null })
+    return fsErrorResponse(c, e)
   }
 })
 
@@ -1385,7 +1395,7 @@ fsRouter.post("/search", async (c) => {
       data: { content, total: result.total },
     })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })
 
@@ -1471,7 +1481,7 @@ fsRouter.post("/batch_rename", async (c) => {
     }
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })
 
@@ -1551,7 +1561,7 @@ fsRouter.post("/regex_rename", async (c) => {
     }
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })
 
@@ -1620,7 +1630,7 @@ fsRouter.post("/recursive_move", async (c) => {
       data: null,
     })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })
 
@@ -1652,7 +1662,7 @@ fsRouter.post("/remove_empty_directory", async (c) => {
     await removeEmptyDirs(srcPath)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })
 
@@ -1706,7 +1716,7 @@ fsRouter.post("/link", async (c) => {
       },
     })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })
 
@@ -1778,7 +1788,7 @@ async function directUpload(
     }
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 }
 
@@ -1801,8 +1811,23 @@ function splitUploadPath(uploadPath: string): { dir: string; name: string } {
  * **用户私有状态**，只有创建者可续传/完成/查询。非本人会话一律按「不存在」
  * 处理，既不泄露其存在，也不允许跨用户续传。
  */
-function sessionOwnedBy(session: any, user: any): boolean {
-  return Boolean(session) && session.owner_id !== undefined && session.owner_id === user?.id
+function sessionOwnedBy(session: MultipartSession, user: any): boolean {
+  return (
+    session.owner_id !== undefined &&
+    session.owner_id === user?.id &&
+    session.owner_root === getActualPath(user, "/")
+  )
+}
+
+// 初始化、续传、完成共用同一个目录和文件授权判断。路径相对用户根保存，
+// 驱动会话只可在创建时的根下使用，每次写入都重新读取当前 ACL。
+async function multipartTarget(c: any, user: any, path: string) {
+  const { dir, name } = splitUploadPath(path)
+  const actualDir = getActualPath(user, dir)
+  const target = getActualPath(user, path)
+  if (!isWithinUserRoot(user, actualDir) || !isWithinUserRoot(user, target)) return null
+  if (await deniedByMetaWriteAcl(c, user, [actualDir, target])) return null
+  return { actualDir, name }
 }
 
 fsRouter.post("/multipart/init", async (c) => {
@@ -1843,14 +1868,23 @@ fsRouter.post("/multipart/init", async (c) => {
     return tooLargeResponse(c, maxUpload)
   }
 
-  const { dir, name } = splitUploadPath(rawPath)
-  const actualDir = getActualPath(user, dir)
-  if (await deniedByMetaWriteAcl(c, user, [actualDir, `${actualDir}/${name}`.replace(/\/{2,}/g, "/")]))
-    return permissionDenied(c)
+  const parts = splitUploadPath(rawPath)
+  const dir = canonicalVirtualPath(parts.dir)
+  const fileName = decodePathFully(parts.name)
+  try {
+    validateFileName(fileName)
+  } catch {
+    return c.json({ code: 400, message: "Invalid file name", data: null }, 400)
+  }
+  const path = (dir === "/" ? "" : dir) + "/" + fileName
+  const target = await multipartTarget(c, user, path)
+  if (!target) return permissionDenied(c)
+  const { actualDir, name } = target
+  const ownerRoot = getActualPath(user, "/")
   const requestContext = getStorageRequestContext(c)
 
   try {
-    const resolved = await resolvePath(actualDir)
+    const resolved = await resolvePath(actualDir, c.env)
     if (resolved.isVirtual) {
       throw new Error("failed get storage: storage not found")
     }
@@ -1867,10 +1901,10 @@ fsRouter.post("/multipart/init", async (c) => {
     const chunkSize = Math.min(clampChunkSize(rawChunk), partLimit)
     const totalChunks = Math.max(1, Math.ceil(size / chunkSize))
 
-    // 断点续传：同 owner + path+size 的未完成会话直接复用（按用户隔离）
+    // 断点续传只复用同一用户、同一根目录、同一路径和大小的未完成会话。
     let session: MultipartSession
     let resumed = false
-    const existing = findReceivingSession(rawPath, size, user.id)
+    const existing = findReceivingSession(path, size, user.id, ownerRoot)
     if (existing) {
       session = existing
       resumed = true
@@ -1886,7 +1920,7 @@ fsRouter.post("/multipart/init", async (c) => {
         upload_id: newUploadId(),
         state: "receiving",
         attempt: 0,
-        path: rawPath,
+        path,
         size,
         chunk_size: chunkSize,
         total_chunks: totalChunks,
@@ -1895,7 +1929,7 @@ fsRouter.post("/multipart/init", async (c) => {
         partMd5s: new Array(totalChunks).fill(undefined),
         storage_driver: resolved.storage!.driver,
         owner_id: user.id,
-        owner_root: getActualPath(user, "/"),
+        owner_root: ownerRoot,
         created_at: Date.now(),
       }
       // 秒传：驱动返回 reuse 标记
@@ -1919,7 +1953,7 @@ fsRouter.post("/multipart/init", async (c) => {
       data: { ...mpSnapshot(session), resumed },
     })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })
 
@@ -1942,6 +1976,9 @@ fsRouter.put("/multipart/chunk", async (c) => {
     return c.json({ code: 400, message: "invalid X-Chunk-Index", data: null }, 400)
   }
 
+  const target = await multipartTarget(c, user, session.path)
+  if (!target) return permissionDenied(c)
+
   // 幂等：已收分片直接返回当前快照
   if (session.received.has(chunkIndex)) {
     return c.json({ code: 200, message: "success", data: mpSnapshot(session) })
@@ -1949,9 +1986,7 @@ fsRouter.put("/multipart/chunk", async (c) => {
 
   const requestContext = getStorageRequestContext(c)
   try {
-    const resolved = await resolvePath(
-      getActualPath(user, splitUploadPath(session.path).dir),
-    )
+    const resolved = await resolvePath(target.actualDir, c.env)
     if (resolved.isVirtual) throw new Error("failed get storage: storage not found")
     const driver = await getDriver(resolved.storage!.driver, resolved.storage)
     if (typeof (driver as any).uploadPart !== "function") {
@@ -1983,7 +2018,7 @@ fsRouter.put("/multipart/chunk", async (c) => {
     putSession(session)
     return c.json({ code: 200, message: "success", data: mpSnapshot(session) })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })
 
@@ -2028,9 +2063,9 @@ fsRouter.post("/multipart/complete", async (c) => {
 
   const requestContext = getStorageRequestContext(c)
   try {
-    const resolved = await resolvePath(
-      getActualPath(user, splitUploadPath(session.path).dir),
-    )
+    const target = await multipartTarget(c, user, session.path)
+    if (!target) return permissionDenied(c)
+    const resolved = await resolvePath(target.actualDir, c.env)
     if (resolved.isVirtual) throw new Error("failed get storage: storage not found")
     const driver = await getDriver(resolved.storage!.driver, resolved.storage)
     if (typeof (driver as any).completeUploadSession !== "function") {
@@ -2060,7 +2095,7 @@ fsRouter.post("/multipart/complete", async (c) => {
       session.error = safeErrorMessage(e)
       putSession(session)
     }
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   } finally {
     multipartCompletingInFlight.delete(session.upload_id)
   }
@@ -2112,16 +2147,14 @@ function isNativelySupported(fmt: ArchiveFormat): boolean {
 /** 下载归档文件字节（复用驱动 get() 的 raw_url + SSRF 防护） */
 async function fetchArchiveBytes(
   c: any,
-  user: any,
-  virtualPath: string,
+  actual: string,
 ): Promise<ArrayBuffer> {
-  const actual = getActualPath(user, virtualPath)
-  const resolved = await resolvePath(actual)
+  const resolved = await resolvePath(actual, c.env)
   if (resolved.isVirtual) throw new Error("failed get storage: storage not found")
   const driver = await getDriver(resolved.storage!.driver, resolved.storage)
   let item: any
   try {
-    item = await driver.get(virtualPath, resolved.physical!)
+    item = await driver.get(actual, resolved.physical!)
   } finally {
     await flushPendingDriverState(
       resolved.storage!.driver,
@@ -2269,19 +2302,14 @@ fsRouter.post("/archive/meta", async (c) => {
       data: null,
     }, 501)
   }
+  const actual = getActualPath(user, path)
+  if (!isWithinUserRoot(user, actual)) return permissionDenied(c)
   try {
     // 与 /fs/get 共用 meta 判定：密码保护的归档不能靠归档接口绕过密码
-    if (
-      await deniedByMetaReadAcl(
-        c,
-        user,
-        getActualPath(user, path),
-        String(body.password || ""),
-      )
-    ) {
+    if (await deniedByMetaReadAcl(c, user, actual, String(body.password || ""))) {
       return permissionDenied(c)
     }
-    const bytes = await fetchArchiveBytes(c, user, path)
+    const bytes = await fetchArchiveBytes(c, actual)
     const archive = parseZip(bytes)
     const tree = buildArchiveTree(archive)
     return c.json({
@@ -2296,7 +2324,7 @@ fsRouter.post("/archive/meta", async (c) => {
       },
     })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })
 
@@ -2370,19 +2398,14 @@ fsRouter.post("/archive/list", async (c) => {
       data: null,
     }, 501)
   }
+  const actual = getActualPath(user, path)
+  if (!isWithinUserRoot(user, actual)) return permissionDenied(c)
   try {
     // 与 /fs/get 共用 meta 判定：密码保护的归档不能靠归档接口绕过密码
-    if (
-      await deniedByMetaReadAcl(
-        c,
-        user,
-        getActualPath(user, path),
-        String(body.password || ""),
-      )
-    ) {
+    if (await deniedByMetaReadAcl(c, user, actual, String(body.password || ""))) {
       return permissionDenied(c)
     }
-    const bytes = await fetchArchiveBytes(c, user, path)
+    const bytes = await fetchArchiveBytes(c, actual)
     const archive = parseZip(bytes)
     const content = buildArchiveListing(archive.entries, innerPath)
     return c.json({
@@ -2391,7 +2414,7 @@ fsRouter.post("/archive/list", async (c) => {
       data: { content, total: content.length },
     })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })
 
@@ -2440,7 +2463,7 @@ fsRouter.post("/archive/decompress", async (c) => {
       ) {
         return permissionDenied(c)
       }
-      const bytes = await fetchArchiveBytes(c, user, srcPath)
+      const bytes = await fetchArchiveBytes(c, actualSrc)
       const archive = parseZip(bytes)
       const prefix = innerPath ? innerPath.replace(/^\/+|\/+$/g, "") + "/" : ""
       for (const entry of archive.entries) {
@@ -2500,6 +2523,6 @@ fsRouter.post("/archive/decompress", async (c) => {
     }
     return c.json({ code: 200, message: "success", data: { task: null, count } })
   } catch (e: any) {
-    return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
+    return fsErrorResponse(c, e, 500)
   }
 })

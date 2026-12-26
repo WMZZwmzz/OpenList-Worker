@@ -11,34 +11,33 @@ export function escapeRegExp(value: string): string {
   return String(value ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
-/**
- * 与 internal/model/db.ts resolvePath() 完全一致的「多重百分号解码」视图。
- *
- * 这里必须**一直解码到稳定**，不能只解固定次数：`%2e%2e` 每多套一层就多一个
- * `%25`，固定 4 次会被 5 层编码绕过（判定时仍是普通段，真正落盘时再解一次就
- * 成了 `..`）。每次成功解码都会缩短字符串并减少 `%` 数量，因此循环必然收敛；
- * 上限只是防御性兜底（33 层编码的字符串长度已超过任何请求体上限）。
- */
+/** 非法或过深的路径编码。使用 Hono 的 getResponse 接口，底层无需引入路由依赖。 */
+export class PathDecodingError extends Error {
+  getResponse(): Response {
+    return Response.json({ code: 400, message: this.message, data: null }, { status: 400 })
+  }
+}
+
+// 每轮只保证字符串变短。第 64 轮后仍有可解码的字节时，绝不能把中间值交给下游。
 const MAX_DECODE_ROUNDS = 64
+const encodedByte = /%[0-9a-f]{2}/i
 
 export function decodePathFully(value: string): string {
   let out = String(value ?? "")
-  for (let i = 0; i < MAX_DECODE_ROUNDS; i++) {
-    let decoded: string
-    try {
-      decoded = decodeURIComponent(out)
-    } catch {
-      // 解码失败沿用当前值，与 resolvePath 一致
-      break
+  for (let i = 0; encodedByte.test(out); i++) {
+    if (i >= MAX_DECODE_ROUNDS) {
+      throw new PathDecodingError("path decoding exceeded maximum rounds")
     }
-    if (decoded === out) break
-    out = decoded
+    try {
+      // 保留文件名中的字面百分号（如 100%.txt），同时解码其余路径段。
+      out = decodeURIComponent(out.replace(/%(?![0-9a-f]{2})/gi, "%25"))
+    } catch {
+      throw new PathDecodingError("invalid path encoding")
+    }
   }
   return (
     out
       .replace(/\\/g, "/")
-      .replace(/%5c/gi, "/")
-      .replace(/%2f/gi, "/")
       .replace(/\/+/g, "/")
       // F-075: 旧实现是整串 `.replace(/\.{3,}/g, "..")`，会把文件名里合法的
       // 连续点静默改写（`别哭了...(1).mp3` → `别哭了..(1).mp3`），这类文件因此
